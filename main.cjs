@@ -603,7 +603,10 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      // Live use: MIDI pedals, song changes and preloading keep full speed while another
+      // program (lyrics, slides) covers or minimizes this window.
+      backgroundThrottling: false
     }
   });
 
