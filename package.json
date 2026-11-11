@@ -1,6 +1,6 @@
 {
   "name": "multitracks-live",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "license": "GPL-3.0-only",
   "description": "Reproductor multitrack local para uso en vivo",
@@ -66,7 +66,9 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "artifactName": "Compas-Setup-${version}-${arch}.${ext}"

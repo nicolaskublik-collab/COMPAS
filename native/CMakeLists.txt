@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 
+# Static C++ runtime: the engine also runs on computers without the Visual C++ Redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 project(CompasAudio LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
