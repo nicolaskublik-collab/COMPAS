@@ -1174,6 +1174,7 @@ body.settings-active #player-view { display: none; }
 .queue-chip { width: fit-content; padding: 2px 6px; border-radius: 4px; font: 600 7px var(--mono); letter-spacing: .7px; }
 .queue-chip-cue { color: #1f1608; background: var(--orange); }
 .queue-chip-missing { color: #ffd9d4; background: #5b2620; }
+.queue-chip-next { color: #a9d8c4; border: 1px solid #2f5a4a; background: #142620; }
 
 /* Missing audio files after moving folders or changing computers. */
 .missing-files-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; max-width: 1100px; padding: 12px 16px; margin: 16px auto 0; border: 1px solid #6a3027; border-radius: 10px; background: #2a1714; }

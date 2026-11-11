@@ -152,6 +152,10 @@ const state = {
   // A key/tempo change of the playing song is loading in the engine.
   refreshPending: false,
   prepareTimer: null,
+  // Next song of the setlist, loaded in the background while the current one plays.
+  backgroundSongId: null,
+  backgroundReady: false,
+  nextPreloadTimer: null,
   playingSetlistId: null,
   engineSampleRate: 48000,
   songTempo: { ratio: 1, detectedBpm: 0 },
@@ -627,6 +631,11 @@ function renderSetlists() {
         const chip = document.createElement('span');
         chip.className = 'queue-chip queue-chip-cue';
         chip.textContent = state.cuePrepared ? 'EN ESPERA · LISTA' : 'EN ESPERA';
+        copy.append(chip);
+      } else if (song.id === state.backgroundSongId && state.backgroundReady && song.id !== state.selectedSongId) {
+        const chip = document.createElement('span');
+        chip.className = 'queue-chip queue-chip-next';
+        chip.textContent = 'SIGUIENTE · CARGADA';
         copy.append(chip);
       }
       if (missingCountForSong(song.id) > 0) {
@@ -1388,7 +1397,9 @@ function handleSongEnded() {
   elements.position.textContent = '00:00';
   elements.progress.value = '0';
   if (state.cuedSongId) promoteCue();
-  else setStatus('Reproducción finalizada.');
+  else if (state.backgroundReady && songById(state.backgroundSongId)) {
+    setStatus(`Reproducción finalizada. «${songById(state.backgroundSongId).name}» ya está cargada: → y Espacio la inician.`);
+  } else setStatus('Reproducción finalizada.');
 }
 
 function updateTimeline() {
@@ -1660,7 +1671,8 @@ function cueSong(songId) {
   if (state.cuedSongId === songId) return;
   const song = songById(songId);
   state.cuedSongId = songId;
-  state.cuePrepared = false;
+  // The next song may already be loaded in the background.
+  state.cuePrepared = songId === state.backgroundSongId && state.backgroundReady;
   state.cueError = '';
   renderCue();
   renderSetlists();
@@ -1676,9 +1688,11 @@ function cancelCue() {
   state.cueError = '';
   window.clearTimeout(state.prepareTimer);
   window.multitracks.audioCommand({ action: 'release', songId }).catch(() => {});
+  if (songId === state.backgroundSongId) clearBackgroundSong();
   renderCue();
   renderSetlists();
   setStatus('Se canceló la canción en espera.');
+  if (state.isPlaying) scheduleNextPreload();
 }
 
 async function startCuedSong() {
@@ -1725,12 +1739,19 @@ function schedulePrepare(songId) {
   state.prepareTimer = window.setTimeout(() => prepareSongInEngine(songId), 250);
 }
 
-async function prepareSongInEngine(songId) {
+// quiet: background preload of the next song; failures stay silent until the song is chosen.
+async function prepareSongInEngine(songId, { quiet = false } = {}) {
   const song = songById(songId);
   const setlist = activeSetlist();
   if (!song || !setlist?.songIds.includes(songId) || !state.settings.selectedAudioDevice) return;
   if (!song.clickOnly && song.tracks.length === 0) return;
+  // The engine keeps one song ready besides the one playing: this one replaces the preload.
+  if (!quiet && songId !== state.backgroundSongId) clearBackgroundSong();
   if (missingCountForSong(songId) > 0) {
+    if (quiet) {
+      clearBackgroundSong();
+      return;
+    }
     if (songId === state.cuedSongId) {
       state.cueError = 'Faltan archivos: usa «Ubicar archivos» arriba';
       renderCue();
@@ -1744,6 +1765,10 @@ async function prepareSongInEngine(songId) {
     if (!current) return;
     await window.multitracks.audioCommand({ action: 'prepare', ...songCommand(current, setlist) });
   } catch (error) {
+    if (quiet) {
+      if (songId === state.backgroundSongId) clearBackgroundSong();
+      return;
+    }
     if (songId === state.cuedSongId) {
       state.cueError = 'No se pudo preparar';
       renderCue();
@@ -1751,6 +1776,34 @@ async function prepareSongInEngine(songId) {
     setStatus(`No se pudo preparar «${song.name}»: ${error.message}`);
     if (/Faltan archivos/.test(error.message)) refreshMissingTracks(true);
   }
+}
+
+function clearBackgroundSong() {
+  window.clearTimeout(state.nextPreloadTimer);
+  state.nextPreloadTimer = null;
+  const hadChip = state.backgroundReady;
+  state.backgroundSongId = null;
+  state.backgroundReady = false;
+  if (hadChip) renderSetlists();
+}
+
+// A few seconds after a song starts, the next one of the setlist loads in the background so
+// moving on is instant. It never replaces a song the user put in waiting.
+function scheduleNextPreload() {
+  window.clearTimeout(state.nextPreloadTimer);
+  state.nextPreloadTimer = window.setTimeout(preloadNextSong, 3000);
+}
+
+function preloadNextSong() {
+  state.nextPreloadTimer = null;
+  if (!state.isPlaying || state.cuedSongId || state.startingSongId || state.pendingSongSwitch) return;
+  const songIds = activeSetlist()?.songIds ?? [];
+  const index = songIds.indexOf(state.selectedSongId);
+  const nextId = index >= 0 ? songIds[index + 1] : null;
+  if (!nextId || nextId === state.selectedSongId || nextId === state.backgroundSongId) return;
+  state.backgroundSongId = nextId;
+  state.backgroundReady = false;
+  prepareSongInEngine(nextId, { quiet: true });
 }
 
 async function saveLibraryNow() {
@@ -1809,6 +1862,8 @@ async function locateMissingTracks() {
       schedulePrepare(state.cuedSongId);
     } else if (!state.isPlaying && state.selectedSongId && missingCountForSong(state.selectedSongId) === 0) {
       schedulePrepare(state.selectedSongId);
+    } else if (state.isPlaying && !state.cuedSongId && !state.backgroundSongId) {
+      scheduleNextPreload();
     }
     setStatus(result.remaining === 0
       ? `Se volvieron a enlazar ${result.fixed} pista(s). No falta ningún archivo.`
@@ -2638,7 +2693,8 @@ window.multitracks.onAudioEvent((event) => {
     return;
   }
   if (event.event === 'preparing') {
-    const progress = `pista ${event.done} de ${event.total}${event.stage === 'pitch' ? ', ajustando tono y tempo' : ''}`;
+    const stageText = event.stage === 'pitch' ? ', ajustando tono y tempo' : event.stage === 'cache' ? ', desde caché' : '';
+    const progress = `pista ${event.done} de ${event.total}${stageText}`;
     if (event.songId && event.songId === state.cuedSongId) {
       state.cuePrepared = false;
       elements.cueSongState.textContent = `Preparando: ${progress}…`;
@@ -2653,6 +2709,11 @@ window.multitracks.onAudioEvent((event) => {
     return;
   }
   if (event.event === 'prepared') {
+    if (event.songId === state.backgroundSongId && event.songId !== state.cuedSongId && event.songId !== selectedId) {
+      state.backgroundReady = true;
+      renderSetlists();
+      return;
+    }
     if (event.songId === state.cuedSongId) {
       state.cuePrepared = true;
       state.cueError = '';
@@ -2666,7 +2727,10 @@ window.multitracks.onAudioEvent((event) => {
     }
     return;
   }
-  if (event.event === 'prepare-deferred') return;
+  if (event.event === 'prepare-deferred') {
+    if (event.songId === state.backgroundSongId) clearBackgroundSong();
+    return;
+  }
   if (event.event === 'playing') {
     if (event.songId && event.songId !== selectedId) return;
     const song = selectedSong();
@@ -2722,6 +2786,9 @@ window.multitracks.onAudioEvent((event) => {
     if (state.loopRegionId) sendLoopState();
     // A song chosen while this one was loading gets loaded now.
     if (state.cuedSongId && !state.cuePrepared) schedulePrepare(state.cuedSongId);
+    // Starting a song can replace the engine's preloaded one; ask again (instant if it is kept).
+    clearBackgroundSong();
+    if (!state.cuedSongId) scheduleNextPreload();
     const rerouted = describeRerouted(event.rerouted);
     setStatus(`${state.lastCacheWarning || (song?.clickOnly
       ? 'Reproduciendo click. Pulsa Detener para terminar.'
@@ -2741,6 +2808,8 @@ window.multitracks.onAudioEvent((event) => {
     setTransportButton(true);
     startPlaybackStatusTimer();
     setStatus('Reproduciendo.');
+    // Paused before the next song had started loading.
+    if (!state.cuedSongId && !state.backgroundSongId) scheduleNextPreload();
     return;
   }
   if (event.event === 'status') {
@@ -2779,6 +2848,7 @@ window.multitracks.onAudioEvent((event) => {
     return;
   }
   if (event.event === 'engine-exit') {
+    clearBackgroundSong();
     state.isPlaying = false;
     state.audioPrepared = false;
     state.startingSongId = null;
@@ -2793,6 +2863,11 @@ window.multitracks.onAudioEvent((event) => {
     return;
   }
   if (event.event === 'error') {
+    if (event.songId && event.songId === state.backgroundSongId && event.songId !== selectedId
+      && event.songId !== state.cuedSongId) {
+      clearBackgroundSong();
+      return;
+    }
     if (event.songId && event.songId === state.cuedSongId) {
       state.cuePrepared = false;
       state.cueError = 'No se pudo preparar';

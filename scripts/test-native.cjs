@@ -16,7 +16,8 @@ const tests = [
   'song-swap',
   'loop-crossfade',
   'declick',
-  'track-cache'
+  'track-cache',
+  'transposed-cache'
 ];
 
 for (const test of tests) {

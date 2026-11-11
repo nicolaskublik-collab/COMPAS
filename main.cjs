@@ -6,6 +6,7 @@ const readline = require('node:readline');
 const { createHash, randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
 const { isGuideTrackName, findMissingTracks, relocateTracks } = require('./library-paths.cjs');
+const { pruneAudioCache } = require('./audio-cache.cjs');
 
 const PLAYABLE_AUDIO_EXTENSIONS = new Set(['.wav', '.mp3', '.flac', '.ogg']);
 const AUDIO_EXTENSIONS = new Set([...PLAYABLE_AUDIO_EXTENSIONS, '.opus', '.m4a', '.aac', '.aiff', '.aif']);
@@ -370,6 +371,21 @@ function stopAudioEngineProcess() {
   rejectAudioEngineReady = null;
 }
 
+function audioCacheDirectory() {
+  return path.join(app.getPath('userData'), 'audio-cache');
+}
+
+let cachePruneTimer = null;
+
+// Runs a while after songs load, so it never competes with loading or playback.
+function scheduleCachePrune(delayMs = 30000) {
+  clearTimeout(cachePruneTimer);
+  cachePruneTimer = setTimeout(() => {
+    cachePruneTimer = null;
+    pruneAudioCache(audioCacheDirectory()).catch(() => {});
+  }, delayMs);
+}
+
 function ensureAudioEngine() {
   if (audioEngineProcess && !audioEngineProcess.killed && audioEngineReadyPromise) {
     return audioEngineReadyPromise;
@@ -390,6 +406,7 @@ function ensureAudioEngine() {
       const event = JSON.parse(line);
       if (event.event === 'ready') resolveAudioEngineReady?.();
       else if (window && !window.isDestroyed()) window.webContents.send('audio:event', event);
+      if (event.event === 'playing' || event.event === 'prepared') scheduleCachePrune();
     } catch (error) {
       if (window && !window.isDestroyed()) {
         window.webContents.send('audio:event', {
@@ -530,7 +547,7 @@ async function sendAudioCommand(command) {
         deviceId,
         sampleRate: settings.selectedSampleRate,
         bufferFrames: settings.bufferFrames,
-        cacheDirectory: path.join(app.getPath('userData'), 'audio-cache'),
+        cacheDirectory: audioCacheDirectory(),
         clickOnly: song.clickOnly,
         startOffsetSeconds,
         followPosition: command.followPosition === true,
@@ -932,6 +949,7 @@ app.whenReady().then(async () => {
   await loadLibrary();
   await loadSettings();
   createWindow();
+  scheduleCachePrune(20000);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

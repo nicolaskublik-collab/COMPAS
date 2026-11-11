@@ -21,8 +21,8 @@ Visual Studio Build Tools, CMake y Node.js solo hacen falta para modificar el c�
 4. Ejecuta `npm start`. Esto compila el motor de audio nativo antes de abrir la aplicación.
 
 `npm run check` comprueba la sintaxis de JavaScript y compila el motor nativo.
-`npm run test:native` comprueba pitch, sincronía de tempo opcional, protección de guías, ruteo y salidas faltantes, transiciones, bucles, fundidos de pausa y búsqueda, y caché de análisis.
-`npm run test:js` comprueba la detección de pistas guía y la relocalización de archivos movidos.
+`npm run test:native` comprueba pitch, sincronía de tempo opcional, protección de guías, ruteo y salidas faltantes, transiciones, bucles, fundidos de pausa y búsqueda, caché de análisis en 16 bits y caché de canciones transportadas.
+`npm run test:js` comprueba la detección de pistas guía, la relocalización de archivos movidos y el límite de tamaño de la caché.
 `npm run dist:win` compila el motor y genera un instalador Windows x64 en `dist`.
 
 ## Uso inicial
@@ -33,6 +33,7 @@ Visual Studio Build Tools, CMake y Node.js solo hacen falta para modificar el c�
 - Ordena las canciones con las flechas del detalle del setlist; esos números también permiten saltar directamente con las teclas 1–9.
 - Con la música detenida, al elegir una canción (cola, flechas o números) el motor la carga en segundo plano; Espacio la inicia al instante.
 - Con la música sonando, elegir otra canción **no corta la actual**: la deja «en espera» y la precarga. Espacio (o «Iniciar ahora») la arranca con un fundido corto; Esc la cancela. Si la canción actual termina o la detienes, la que estaba en espera queda lista para Espacio.
+- Unos segundos después de iniciar una canción, la siguiente del setlist se carga sola en segundo plano y aparece como «SIGUIENTE · CARGADA»: pasar a ella con → y Espacio es inmediato. Una canción que pongas en espera tiene prioridad sobre esta precarga.
 - El motor sigue respondiendo a Pausa, Detener y Búsqueda mientras carga otra canción.
 - El botón «Setlist actual» abre rápidamente el detalle de la lista seleccionada.
 - Usa **Exportar setlist** para guardar un archivo `.compas` con el orden, la mezcla y las rutas relativas de las pistas; al exportar, elige una carpeta raíz que contenga todos los stems. **Importar .compas** incorpora una copia del setlist y, si las pistas no se encuentran, permite elegir otra carpeta raíz conservando la estructura de subcarpetas.
@@ -53,14 +54,14 @@ Visual Studio Build Tools, CMake y Node.js solo hacen falta para modificar el c�
 - Al cambiar de tono con la música sonando, sigue sonando el tono anterior hasta que el nuevo está listo y el cambio continúa desde donde va la canción.
 - «Repetir» en una región hace el bucle dentro del motor, exacto y con un fundido de 5 ms. Pausa, Detener y los saltos también usan fundidos cortos para no generar «pops».
 - Si faltan archivos (carpeta movida, otro disco u otra computadora), aparece un aviso con **Ubicar archivos**: elige la carpeta donde están ahora y la app vuelve a enlazar cada pista por su nombre y su carpeta, sin mover ni borrar nada.
-- Elige la tonalidad destino desde la tonalidad original de la canción; el pitch se procesa para conservar la duración y sincronía.
+- Elige la tonalidad destino desde la tonalidad original de la canción; el pitch se procesa para conservar la duración y sincronía. La primera vez que usas un tono se procesa (unos segundos); esa versión queda guardada en la caché y las siguientes veces carga casi al instante.
 - Cada canción guarda su propia configuración de click: activación, BPM, compás y volumen.
 - El metrónomo de cada canción, incluida una canción solo con click, sigue hasta que pulses **Detener**.
 - En **Configuración** elige un dispositivo ASIO o WASAPI, una frecuencia admitida por ese dispositivo y el tamaño del búfer. Los búferes pequeños reducen latencia, pero pueden requerir una computadora más rápida.
 - Cada pista se puede asignar al master estéreo, a una salida mono o a un par estéreo.
 - Asigna MIDI Learn a Reproducir, Detener y Siguiente canción.
 
-La biblioteca, las mezclas y la caché PCM/forma de onda/tempo se guardan localmente en los datos de usuario de la aplicación (`audio-cache`). La caché se invalida si cambia el archivo fuente o el sample rate; los archivos de audio permanecen en su ubicación original.
+La biblioteca, las mezclas y la caché de audio/forma de onda/tempo se guardan localmente en los datos de usuario de la aplicación (`audio-cache`). La caché guarda en 16 bits el audio decodificado de cada pista y cada versión de tono o tempo que se reprodujo. Se invalida si cambia el archivo fuente o el sample rate, y la app la mantiene por debajo de 12 GB borrando lo que lleva más tiempo sin usarse (nunca lo de las canciones cargadas en ese momento). Los archivos de audio originales permanecen en su ubicación y nunca se modifican.
 
 ## Instalador y GitHub
 
@@ -70,7 +71,7 @@ Para continuar el proyecto desde otra PC, clona el repositorio, instala Node.js 
 
 ## Alcance actual
 
-El motor nativo usa RtAudio para ASIO/WASAPI, miniaudio para decodificar audio y Signalsmith Stretch para cambiar el pitch sin cambiar la duración. Para conservar el ruteo y los faders independientes, el pitch/time-stretch todavía se procesa por pista; el bus DSP compartido no está implementado aún. Las fuentes y licencias están en `native/vendor`; el proyecto se distribuye bajo GPLv3. El cambio de tono requiere tiempo de preparación (las pistas se procesan en paralelo, en segundo plano) y el consumo de CPU depende de la cantidad de pistas. Cada canción cargada ocupa en memoria unos 23 MB por minuto por pista; con una canción sonando y otra en espera, la memoria se duplica.
+El motor nativo usa RtAudio para ASIO/WASAPI, miniaudio para decodificar audio y Signalsmith Stretch para cambiar el pitch sin cambiar la duración. Para conservar el ruteo y los faders independientes, el pitch/time-stretch todavía se procesa por pista; el bus DSP compartido no está implementado aún. Las fuentes y licencias están en `native/vendor`; el proyecto se distribuye bajo GPLv3. Un tono nuevo requiere tiempo de preparación la primera vez (las pistas se procesan en paralelo, en segundo plano, con menos hilos y menor prioridad mientras suena música para no afectar el audio) y el consumo de CPU depende de la cantidad de pistas. El audio se reproduce desde memoria en 16 bits: cada canción cargada ocupa unos 11 MB por minuto por pista, y con una canción sonando y otra lista, el doble.
 
 MIDI Learn usa Web MIDI cuando Windows y el dispositivo lo permiten; debe probarse con el controlador real. Antes de usarla en un servicio, prueba las canciones, la sincronía y los niveles con tu equipo de audio.
 

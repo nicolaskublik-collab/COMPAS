@@ -2,6 +2,10 @@
 #define NOMINMAX
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
 
@@ -50,10 +54,20 @@ constexpr int kTransportPause = 1;
 constexpr int kTransportStop = 2;
 constexpr int kTransportSeek = 3;
 
+// Playback audio is kept as 16-bit PCM scaled to the track's own peak: half the memory and
+// cache size of 32-bit float, with the noise floor 96 dB under the loudest sample of the track.
+struct PcmAudio {
+  std::vector<int16_t> data;
+  float scale{0.0F};
+  size_t frames() const { return data.size() / kChannels; }
+};
+
 struct AudioTrack {
   std::string id;
   std::string name;
-  std::vector<float> samples;
+  std::string path;
+  std::string cacheKey;
+  PcmAudio pcm;
   bool pitchEnabled{true};
   double analyzedBpm{0.0};
   double tempoConfidence{0.0};
@@ -131,8 +145,11 @@ struct AudioEngine {
 };
 
 std::mutex outputMutex;
+// Self-tests print only their result.
+std::atomic<bool> eventsMuted{false};
 
 void emit(const json& message) {
+  if (eventsMuted.load()) return;
   std::lock_guard<std::mutex> lock(outputMutex);
   std::cout << message.dump() << std::endl;
 }
@@ -244,20 +261,61 @@ TempoEstimate analyzeTempo(const std::vector<float>& samples, unsigned int sampl
   return {static_cast<double>(envelopeRate * 60) / refinedLag, bestScore};
 }
 
-void processTrack(AudioTrack& track, int semitones, double durationRatio, unsigned int sampleRate) {
-  if ((semitones == 0 && std::abs(durationRatio - 1.0) < 0.001) || track.samples.empty()) return;
+PcmAudio quantizePcm(const std::vector<float>& samples) {
+  PcmAudio pcm;
+  float peak = 0.0F;
+  for (const float sample : samples) {
+    if (std::isfinite(sample)) peak = std::max(peak, std::abs(sample));
+  }
+  if (peak <= 0.0F) peak = 1.0F;
+  pcm.scale = peak / 32767.0F;
+  const float toInteger = 32767.0F / peak;
+  pcm.data.resize(samples.size());
+  // Triangular dither (±1 step) so quiet fades stay smooth. Digital silence stays silent.
+  uint32_t seed = 0x9E3779B9U;
+  auto random = [&seed] {
+    seed ^= seed << 13;
+    seed ^= seed >> 17;
+    seed ^= seed << 5;
+    return static_cast<float>(seed) / 4294967296.0F;
+  };
+  for (size_t index = 0; index < samples.size(); ++index) {
+    const float sample = samples[index];
+    if (sample == 0.0F || !std::isfinite(sample)) {
+      pcm.data[index] = 0;
+      continue;
+    }
+    const float dither = random() + random() - 1.0F;
+    const float value = std::clamp(sample * toInteger + dither, -32767.0F, 32767.0F);
+    // Round half away from zero without a library call: this runs for every sample.
+    pcm.data[index] = static_cast<int16_t>(value >= 0.0F ? value + 0.5F : value - 0.5F);
+  }
+  return pcm;
+}
 
-  const size_t frames = track.samples.size() / kChannels;
+std::vector<float> pcmToFloat(const PcmAudio& pcm) {
+  std::vector<float> samples(pcm.data.size());
+  for (size_t index = 0; index < pcm.data.size(); ++index) samples[index] = pcm.data[index] * pcm.scale;
+  return samples;
+}
+
+// Changes key and/or duration of interleaved stereo audio in place.
+void processSamples(std::vector<float>& samples, int semitones, double durationRatio, unsigned int sampleRate) {
+  if ((semitones == 0 && std::abs(durationRatio - 1.0) < 0.001) || samples.empty()) return;
+
+  const size_t frames = samples.size() / kChannels;
   const size_t outputFrames = std::max<size_t>(1, static_cast<size_t>(std::llround(frames * durationRatio)));
   if (frames > static_cast<size_t>(INT_MAX) || outputFrames > static_cast<size_t>(INT_MAX)) {
     throw std::runtime_error("La pista es demasiado larga para el procesamiento de tiempo y tono.");
   }
   std::vector<std::vector<float>> input(kChannels, std::vector<float>(frames));
-  std::vector<std::vector<float>> output(kChannels, std::vector<float>(outputFrames));
   for (size_t frame = 0; frame < frames; ++frame) {
-    input[0][frame] = track.samples[frame * kChannels];
-    input[1][frame] = track.samples[frame * kChannels + 1];
+    input[0][frame] = samples[frame * kChannels];
+    input[1][frame] = samples[frame * kChannels + 1];
   }
+  // Free the interleaved copy while the stretcher runs: several tracks are processed at once.
+  std::vector<float>().swap(samples);
+  std::vector<std::vector<float>> output(kChannels, std::vector<float>(outputFrames));
 
   float* inputChannels[kChannels] = {input[0].data(), input[1].data()};
   float* outputChannels[kChannels] = {output[0].data(), output[1].data()};
@@ -272,10 +330,11 @@ void processTrack(AudioTrack& track, int semitones, double durationRatio, unsign
     stretcher.process(inputChannels, static_cast<int>(frames), outputChannels, static_cast<int>(outputFrames));
   }
 
-  track.samples.resize(outputFrames * kChannels);
+  input.clear();
+  samples.resize(outputFrames * kChannels);
   for (size_t frame = 0; frame < outputFrames; ++frame) {
-    track.samples[frame * kChannels] = output[0][frame];
-    track.samples[frame * kChannels + 1] = output[1][frame];
+    samples[frame * kChannels] = output[0][frame];
+    samples[frame * kChannels + 1] = output[1][frame];
   }
 }
 
@@ -287,13 +346,14 @@ size_t countRisingCrossings(const std::vector<float>& samples, size_t startFrame
   return crossings;
 }
 
-void fillSine(AudioTrack& track, double frequency, size_t frames) {
-  track.samples.resize(frames * kChannels);
+std::vector<float> makeSine(double frequency, size_t frames) {
+  std::vector<float> samples(frames * kChannels);
   for (size_t frame = 0; frame < frames; ++frame) {
     const float sample = static_cast<float>(std::sin(6.283185307179586 * frequency * frame / kSampleRate));
-    track.samples[frame * kChannels] = sample;
-    track.samples[frame * kChannels + 1] = sample;
+    samples[frame * kChannels] = sample;
+    samples[frame * kChannels + 1] = sample;
   }
+  return samples;
 }
 
 std::vector<float> makePulseTrain(double bpm, double seconds) {
@@ -314,42 +374,40 @@ std::vector<float> makePulseTrain(double bpm, double seconds) {
 }
 
 json testPitchShift() {
-  AudioTrack testTrack;
   constexpr double inputFrequency = 440.0;
   constexpr size_t frames = kSampleRate;
-  fillSine(testTrack, inputFrequency, frames);
-  processTrack(testTrack, 12, 1.0, kSampleRate);
+  std::vector<float> samples = makeSine(inputFrequency, frames);
+  processSamples(samples, 12, 1.0, kSampleRate);
   constexpr size_t startFrame = 10000;
   constexpr size_t endFrame = 40000;
-  const double measuredFrequency = static_cast<double>(countRisingCrossings(testTrack.samples, startFrame, endFrame))
+  const double measuredFrequency = static_cast<double>(countRisingCrossings(samples, startFrame, endFrame))
     * kSampleRate / (endFrame - startFrame);
   return {
-    {"passed", std::abs(measuredFrequency - 880.0) < 40.0 && testTrack.samples.size() == frames * kChannels},
+    {"passed", std::abs(measuredFrequency - 880.0) < 40.0 && samples.size() == frames * kChannels},
     {"inputHz", inputFrequency},
     {"outputHz", measuredFrequency},
     {"inputFrames", frames},
-    {"outputFrames", testTrack.samples.size() / kChannels}
+    {"outputFrames", samples.size() / kChannels}
   };
 }
 
 json testTempoSync() {
-  AudioTrack testTrack;
   constexpr double sourceBpm = 100.0;
-  testTrack.samples = makePulseTrain(sourceBpm, 10.0);
-  const size_t inputFrames = testTrack.samples.size() / kChannels;
+  std::vector<float> samples = makePulseTrain(sourceBpm, 10.0);
+  const size_t inputFrames = samples.size() / kChannels;
 
-  const auto estimate = analyzeTempo(testTrack.samples, kSampleRate);
+  const auto estimate = analyzeTempo(samples, kSampleRate);
   const double ratio = estimate.bpm / 120.0;
-  processTrack(testTrack, 0, ratio, kSampleRate);
+  processSamples(samples, 0, ratio, kSampleRate);
   const size_t expectedFrames = static_cast<size_t>(std::llround(inputFrames * ratio));
   constexpr size_t measurementStart = kSampleRate / 10;
   constexpr size_t measurementEnd = kSampleRate / 3;
-  const double measuredFrequency = static_cast<double>(countRisingCrossings(testTrack.samples, measurementStart, measurementEnd))
+  const double measuredFrequency = static_cast<double>(countRisingCrossings(samples, measurementStart, measurementEnd))
     * kSampleRate / (measurementEnd - measurementStart);
   const bool passed = std::abs(estimate.bpm - sourceBpm) < 1.0
     && estimate.confidence >= 0.12
     && std::abs(measuredFrequency - 440.0) < 40.0
-    && testTrack.samples.size() / kChannels == expectedFrames;
+    && samples.size() / kChannels == expectedFrames;
   return {
     {"passed", passed},
     {"expectedBpm", sourceBpm},
@@ -358,7 +416,7 @@ json testTempoSync() {
     {"targetBpm", 120.0},
     {"toneHzAfterStretch", measuredFrequency},
     {"inputFrames", inputFrames},
-    {"outputFrames", testTrack.samples.size() / kChannels}
+    {"outputFrames", samples.size() / kChannels}
   };
 }
 
@@ -404,8 +462,9 @@ bool needsProcessing(const AudioTrack& track, int semitones, double ratio) {
 
 // Pitch only reaches tracks with "DSP canción" on; the tempo ratio reaches every track so a
 // protected guide stays in time with the music.
-void processSongTrack(AudioTrack& track, int semitones, double ratio, unsigned int sampleRate) {
-  processTrack(track, effectivePitch(semitones, track.pitchEnabled), ratio, sampleRate);
+void processSongTrack(AudioTrack& track, std::vector<float>& samples, int semitones, double ratio,
+                      unsigned int sampleRate) {
+  processSamples(samples, effectivePitch(semitones, track.pitchEnabled), ratio, sampleRate);
   track.tempoSynced = std::abs(ratio - 1.0) >= 0.001;
 }
 
@@ -442,9 +501,9 @@ int safeRoute(int route, unsigned int outputChannels) {
 void mixTrackFrame(float* output, unsigned int outputChannels, const AudioTrack& track,
                    uint64_t frame, float gain) {
   const size_t sourceIndex = static_cast<size_t>(frame) * kChannels;
-  if (sourceIndex + 1 >= track.samples.size()) return;
-  const float left = track.samples[sourceIndex];
-  const float right = track.samples[sourceIndex + 1];
+  if (sourceIndex + 1 >= track.pcm.data.size()) return;
+  const float left = track.pcm.data[sourceIndex] * track.pcm.scale;
+  const float right = track.pcm.data[sourceIndex + 1] * track.pcm.scale;
   const int route = track.outputChannel.load();
   if (route >= 0) {
     if (static_cast<unsigned int>(route) < outputChannels) {
@@ -488,21 +547,21 @@ json testPitchProtection() {
   guide.pitchEnabled = false;
   constexpr double inputFrequency = 440.0;
   constexpr size_t frames = kSampleRate;
-  fillSine(guide, inputFrequency, frames);
+  std::vector<float> samples = makeSine(inputFrequency, frames);
   constexpr double durationRatio = 0.9;
-  processSongTrack(guide, 12, durationRatio, kSampleRate);
+  processSongTrack(guide, samples, 12, durationRatio, kSampleRate);
   constexpr size_t startFrame = 10000;
   constexpr size_t endFrame = 40000;
-  const double measuredFrequency = static_cast<double>(countRisingCrossings(guide.samples, startFrame, endFrame))
+  const double measuredFrequency = static_cast<double>(countRisingCrossings(samples, startFrame, endFrame))
     * kSampleRate / (endFrame - startFrame);
   const size_t expectedFrames = static_cast<size_t>(std::llround(frames * durationRatio));
   return {
     {"passed", std::abs(measuredFrequency - inputFrequency) < 20.0
-      && guide.samples.size() == expectedFrames * kChannels},
+      && samples.size() == expectedFrames * kChannels},
     {"inputHz", inputFrequency},
     {"outputHz", measuredFrequency},
     {"inputFrames", frames},
-    {"outputFrames", guide.samples.size() / kChannels},
+    {"outputFrames", samples.size() / kChannels},
     {"expectedFrames", expectedFrames}
   };
 }
@@ -553,19 +612,19 @@ json testSharedTempoRatio() {
   AudioTrack guide;
   guide.pitchEnabled = false;
   constexpr size_t frames = kSampleRate;
-  fillSine(music, 440.0, frames);
-  fillSine(guide, 440.0, frames);
+  std::vector<float> musicSamples = makeSine(440.0, frames);
+  std::vector<float> guideSamples = makeSine(440.0, frames);
   constexpr double ratio = 0.9;
-  processSongTrack(music, 12, ratio, kSampleRate);
-  processSongTrack(guide, 12, ratio, kSampleRate);
-  const double musicHz = static_cast<double>(countRisingCrossings(music.samples, 10000, 40000)) * kSampleRate / 30000.0;
-  const double guideHz = static_cast<double>(countRisingCrossings(guide.samples, 10000, 40000)) * kSampleRate / 30000.0;
-  const bool passed = music.samples.size() == guide.samples.size()
+  processSongTrack(music, musicSamples, 12, ratio, kSampleRate);
+  processSongTrack(guide, guideSamples, 12, ratio, kSampleRate);
+  const double musicHz = static_cast<double>(countRisingCrossings(musicSamples, 10000, 40000)) * kSampleRate / 30000.0;
+  const double guideHz = static_cast<double>(countRisingCrossings(guideSamples, 10000, 40000)) * kSampleRate / 30000.0;
+  const bool passed = musicSamples.size() == guideSamples.size()
     && std::abs(musicHz - 880.0) < 40.0
     && std::abs(guideHz - 440.0) < 20.0
     && music.tempoSynced && guide.tempoSynced;
   return {{"passed", passed}, {"musicHz", musicHz}, {"guideHz", guideHz},
-    {"musicFrames", music.samples.size() / kChannels}, {"guideFrames", guide.samples.size() / kChannels}};
+    {"musicFrames", musicSamples.size() / kChannels}, {"guideFrames", guideSamples.size() / kChannels}};
 }
 
 json testRouteFallback() {
@@ -579,8 +638,9 @@ json testRouteFallback() {
 }
 
 constexpr size_t kWaveformBins = 1024;
-constexpr char kCacheMagic[] = "COMPAS02";
+constexpr char kCacheMagic[] = "COMPAS03";
 
+// One file per track with the decoded audio, plus one per key/tempo version that was played.
 struct TrackCacheHeader {
   char magic[8]{};
   char key[65]{};
@@ -589,6 +649,9 @@ struct TrackCacheHeader {
   double analyzedBpm{0.0};
   double tempoConfidence{0.0};
   uint64_t frameCount{0};
+  int32_t semitones{0};
+  float sampleScale{0.0F};
+  double tempoRatio{1.0};
 };
 
 struct WaveformPeaks {
@@ -624,11 +687,31 @@ WaveformPeaks makeWaveform(const std::vector<float>& samples) {
   return peaks;
 }
 
-bool readTrackCache(AudioTrack& track, const std::string& cacheDirectory, const std::string& cacheKey,
-                    unsigned int sampleRate) {
-  if (cacheDirectory.empty() || cacheKey.size() != 64) return false;
-  const std::filesystem::path cachePath = std::filesystem::u8path(cacheDirectory)
-    / (cacheKey + ".cmpcache");
+// Which version of a track a cache file holds. The plain decoded audio is {0, 1}.
+struct CacheVariant {
+  int semitones{0};
+  double ratio{1.0};
+  bool isBase() const { return semitones == 0 && std::abs(ratio - 1.0) < 0.001; }
+  long long ratioCode() const { return isBase() ? 1000000LL : std::llround(ratio * 1000000.0); }
+};
+
+std::filesystem::path cacheFilePath(const std::string& cacheDirectory, const std::string& cacheKey,
+                                    const CacheVariant& variant) {
+  std::string name = cacheKey;
+  if (!variant.isBase()) {
+    name += ".p" + std::to_string(variant.semitones) + ".t" + std::to_string(variant.ratioCode());
+  }
+  return std::filesystem::u8path(cacheDirectory) / (name + ".cmpcache");
+}
+
+enum class CacheRead { kAudio, kAnalysisOnly };
+
+// Reads a cache file into the track. Files from an older version of the app or from another
+// sample rate are replaced without a warning; only damaged files produce one.
+bool readTrackCache(AudioTrack& track, const std::string& cacheDirectory, const CacheVariant& variant,
+                    unsigned int sampleRate, CacheRead mode) {
+  if (cacheDirectory.empty() || track.cacheKey.size() != 64) return false;
+  const std::filesystem::path cachePath = cacheFilePath(cacheDirectory, track.cacheKey, variant);
   std::error_code fileError;
   if (!std::filesystem::exists(cachePath, fileError)) {
     if (fileError) track.cacheWarning = "No se pudo consultar la caché: " + fileError.message();
@@ -638,73 +721,79 @@ bool readTrackCache(AudioTrack& track, const std::string& cacheDirectory, const 
   TrackCacheHeader header{};
   if (!input.read(reinterpret_cast<char*>(&header), sizeof(header))
       || std::string(header.magic, sizeof(header.magic)) != kCacheMagic
-      || std::string(header.key) != cacheKey
-      || header.sampleRate != sampleRate
+      || header.sampleRate != sampleRate) {
+    return false;
+  }
+  header.key[sizeof(header.key) - 1] = '\0';
+  if (std::string(header.key) != track.cacheKey
       || header.waveformBins != kWaveformBins
+      || header.semitones != variant.semitones
+      || (variant.isBase() ? std::abs(header.tempoRatio - 1.0) >= 0.001
+                           : std::llround(header.tempoRatio * 1000000.0) != variant.ratioCode())
       || !std::isfinite(header.analyzedBpm) || header.analyzedBpm < 0.0
       || !std::isfinite(header.tempoConfidence) || header.tempoConfidence < 0.0 || header.tempoConfidence > 1.0
+      || !std::isfinite(header.sampleScale) || header.sampleScale <= 0.0F
       || header.frameCount == 0
       || header.frameCount > static_cast<uint64_t>(INT_MAX / kChannels)) {
     track.cacheWarning = "La caché de «" + track.name + "» no es válida; se analizará de nuevo.";
     return false;
   }
-  track.waveformMinimum.resize(header.waveformBins);
-  track.waveformMaximum.resize(header.waveformBins);
-  track.samples.resize(static_cast<size_t>(header.frameCount) * kChannels);
-  if (!input.read(reinterpret_cast<char*>(track.waveformMinimum.data()),
-                  static_cast<std::streamsize>(track.waveformMinimum.size() * sizeof(float)))
-      || !input.read(reinterpret_cast<char*>(track.waveformMaximum.data()),
-                     static_cast<std::streamsize>(track.waveformMaximum.size() * sizeof(float)))
-      || !input.read(reinterpret_cast<char*>(track.samples.data()),
-                     static_cast<std::streamsize>(track.samples.size() * sizeof(float)))) {
-    track.waveformMinimum.clear();
-    track.waveformMaximum.clear();
-    track.samples.clear();
+  track.analyzedBpm = header.analyzedBpm;
+  track.tempoConfidence = header.tempoConfidence;
+  if (mode == CacheRead::kAnalysisOnly) return true;
+
+  std::vector<float> minimum(header.waveformBins);
+  std::vector<float> maximum(header.waveformBins);
+  PcmAudio pcm;
+  pcm.scale = header.sampleScale;
+  pcm.data.resize(static_cast<size_t>(header.frameCount) * kChannels);
+  if (!input.read(reinterpret_cast<char*>(minimum.data()), static_cast<std::streamsize>(minimum.size() * sizeof(float)))
+      || !input.read(reinterpret_cast<char*>(maximum.data()), static_cast<std::streamsize>(maximum.size() * sizeof(float)))
+      || !input.read(reinterpret_cast<char*>(pcm.data.data()),
+                     static_cast<std::streamsize>(pcm.data.size() * sizeof(int16_t)))) {
     track.cacheWarning = "La caché de «" + track.name + "» está incompleta; se analizará de nuevo.";
     return false;
   }
-  if (std::any_of(track.waveformMinimum.begin(), track.waveformMinimum.end(), [](float value) {
-        return !std::isfinite(value) || value < -1.0F || value > 1.0F;
-      })
-      || std::any_of(track.waveformMaximum.begin(), track.waveformMaximum.end(), [](float value) {
-        return !std::isfinite(value) || value < -1.0F || value > 1.0F;
-      })
-      || std::any_of(track.samples.begin(), track.samples.end(), [](float value) {
-        return !std::isfinite(value);
-      })) {
-    track.waveformMinimum.clear();
-    track.waveformMaximum.clear();
-    track.samples.clear();
+  const auto invalidPeak = [](float value) { return !std::isfinite(value) || value < -1.0F || value > 1.0F; };
+  if (std::any_of(minimum.begin(), minimum.end(), invalidPeak)
+      || std::any_of(maximum.begin(), maximum.end(), invalidPeak)) {
     track.cacheWarning = "La caché de «" + track.name + "» contiene datos inválidos; se analizará de nuevo.";
     return false;
   }
-  track.analyzedBpm = header.analyzedBpm;
-  track.tempoConfidence = header.tempoConfidence;
+  input.close();
+  track.waveformMinimum = std::move(minimum);
+  track.waveformMaximum = std::move(maximum);
+  track.pcm = std::move(pcm);
   track.cacheHit = true;
+  // The app removes the least recently used files when the cache grows past its limit.
+  std::filesystem::last_write_time(cachePath, std::filesystem::file_time_type::clock::now(), fileError);
   return true;
 }
 
-void writeTrackCache(const AudioTrack& track, const std::string& cacheDirectory,
-                     const std::string& cacheKey, unsigned int sampleRate,
-                     std::string& warning) {
-  if (cacheDirectory.empty() || cacheKey.size() != 64 || track.samples.empty()) return;
-  const std::filesystem::path directory = std::filesystem::u8path(cacheDirectory);
-  const std::filesystem::path cachePath = directory / (cacheKey + ".cmpcache");
-  const std::filesystem::path temporaryPath = directory / (cacheKey + ".tmp");
+void writeTrackCache(const AudioTrack& track, const std::string& cacheDirectory, const CacheVariant& variant,
+                     unsigned int sampleRate, std::string& warning) {
+  if (cacheDirectory.empty() || track.cacheKey.size() != 64 || track.pcm.data.empty()) return;
+  const std::filesystem::path cachePath = cacheFilePath(cacheDirectory, track.cacheKey, variant);
+  // Unique per thread: a song can use the same file twice.
+  std::filesystem::path temporaryPath = cachePath;
+  temporaryPath += "." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".tmp";
   std::error_code fileError;
-  std::filesystem::create_directories(directory, fileError);
+  std::filesystem::create_directories(cachePath.parent_path(), fileError);
   if (fileError) {
     warning = "No se pudo crear la caché de análisis: " + fileError.message();
     return;
   }
   TrackCacheHeader header{};
   std::copy(std::begin(kCacheMagic), std::end(kCacheMagic) - 1, header.magic);
-  std::copy(cacheKey.begin(), cacheKey.end(), header.key);
+  std::copy(track.cacheKey.begin(), track.cacheKey.end(), header.key);
   header.sampleRate = sampleRate;
   header.waveformBins = static_cast<uint32_t>(track.waveformMinimum.size());
   header.analyzedBpm = track.analyzedBpm;
   header.tempoConfidence = track.tempoConfidence;
-  header.frameCount = track.samples.size() / kChannels;
+  header.frameCount = track.pcm.frames();
+  header.semitones = variant.semitones;
+  header.sampleScale = track.pcm.scale;
+  header.tempoRatio = variant.isBase() ? 1.0 : variant.ratio;
 
   {
     std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
@@ -714,8 +803,8 @@ void writeTrackCache(const AudioTrack& track, const std::string& cacheDirectory,
                          static_cast<std::streamsize>(track.waveformMinimum.size() * sizeof(float)))
         || !output.write(reinterpret_cast<const char*>(track.waveformMaximum.data()),
                          static_cast<std::streamsize>(track.waveformMaximum.size() * sizeof(float)))
-        || !output.write(reinterpret_cast<const char*>(track.samples.data()),
-                         static_cast<std::streamsize>(track.samples.size() * sizeof(float)))
+        || !output.write(reinterpret_cast<const char*>(track.pcm.data.data()),
+                         static_cast<std::streamsize>(track.pcm.data.size() * sizeof(int16_t)))
         || !output.flush()) {
       warning = "No se pudo guardar la caché de «" + track.name + "».";
       output.close();
@@ -736,40 +825,66 @@ json testTrackCache() {
   const auto token = std::chrono::steady_clock::now().time_since_epoch().count();
   const std::filesystem::path directory = std::filesystem::temp_directory_path()
     / ("compas-cache-test-" + std::to_string(token));
+  const std::vector<float> samples = makeSine(440.0, 2048);
   AudioTrack original;
   original.name = "cache test";
+  original.cacheKey = std::string(64, 'a');
   original.analyzedBpm = 120.0;
   original.tempoConfidence = 0.9;
-  original.samples.resize(2048 * kChannels);
-  for (size_t frame = 0; frame < 2048; ++frame) {
-    const float sample = static_cast<float>(std::sin(6.283185307179586 * 440.0 * frame / kSampleRate));
-    original.samples[frame * kChannels] = sample;
-    original.samples[frame * kChannels + 1] = sample;
-  }
-  const auto originalWaveform = makeWaveform(original.samples);
+  original.pcm = quantizePcm(samples);
+  const auto originalWaveform = makeWaveform(samples);
   original.waveformMinimum = originalWaveform.minimum;
   original.waveformMaximum = originalWaveform.maximum;
   const bool hasBipolarPeaks = std::any_of(original.waveformMinimum.begin(), original.waveformMinimum.end(),
       [](float value) { return value < -0.9F; })
     && std::any_of(original.waveformMaximum.begin(), original.waveformMaximum.end(),
       [](float value) { return value > 0.9F; });
-  const std::string key(64, 'a');
   std::string warning;
-  writeTrackCache(original, directory.u8string(), key, kSampleRate, warning);
-  AudioTrack restored;
-  restored.name = original.name;
-  const bool loaded = readTrackCache(restored, directory.u8string(), key, kSampleRate);
-  const bool passed = warning.empty() && loaded && restored.cacheHit
-    && hasBipolarPeaks
-    && restored.samples == original.samples
-    && restored.waveformMinimum == original.waveformMinimum
-    && restored.waveformMaximum == original.waveformMaximum
-    && restored.analyzedBpm == original.analyzedBpm;
+  const CacheVariant base{};
+  const CacheVariant transposed{2, 1.0};
+  writeTrackCache(original, directory.u8string(), base, kSampleRate, warning);
+  writeTrackCache(original, directory.u8string(), transposed, kSampleRate, warning);
+
+  const auto reader = [&original] {
+    auto track = std::make_unique<AudioTrack>();
+    track->name = original.name;
+    track->cacheKey = original.cacheKey;
+    return track;
+  };
+  auto restored = reader();
+  const bool loaded = readTrackCache(*restored, directory.u8string(), base, kSampleRate, CacheRead::kAudio);
+  auto analysis = reader();
+  const bool analysisLoaded = readTrackCache(*analysis, directory.u8string(), transposed, kSampleRate,
+    CacheRead::kAnalysisOnly);
+  auto otherKey = reader();
+  const bool otherKeyMissing = !readTrackCache(*otherKey, directory.u8string(), CacheVariant{3, 1.0}, kSampleRate,
+    CacheRead::kAudio) && otherKey->cacheWarning.empty();
+  auto otherRate = reader();
+  const bool otherRateIgnored = !readTrackCache(*otherRate, directory.u8string(), base, 44100, CacheRead::kAudio)
+    && otherRate->cacheWarning.empty();
+
+  // 16 bits: within about one step of the original float audio.
+  float largestError = 0.0F;
+  const std::vector<float> roundTrip = pcmToFloat(restored->pcm);
+  for (size_t index = 0; index < samples.size() && index < roundTrip.size(); ++index) {
+    largestError = std::max(largestError, std::abs(roundTrip[index] - samples[index]));
+  }
   std::error_code fileError;
-  std::filesystem::remove(directory / (key + ".cmpcache"), fileError);
-  fileError.clear();
-  std::filesystem::remove(directory, fileError);
-  return {{"passed", passed},   {"cacheHit", loaded}, {"waveformBins", restored.waveformMinimum.size()}};
+  const auto fileSize = std::filesystem::file_size(cacheFilePath(directory.u8string(), original.cacheKey, base), fileError);
+  const bool passed = warning.empty() && loaded && restored->cacheHit
+    && hasBipolarPeaks
+    && restored->pcm.data == original.pcm.data
+    && restored->pcm.scale == original.pcm.scale
+    && restored->waveformMinimum == original.waveformMinimum
+    && restored->waveformMaximum == original.waveformMaximum
+    && restored->analyzedBpm == original.analyzedBpm
+    && analysisLoaded && analysis->pcm.data.empty() && !analysis->cacheHit && analysis->analyzedBpm == 120.0
+    && otherKeyMissing && otherRateIgnored
+    && roundTrip.size() == samples.size() && largestError < 2.0F / 32767.0F
+    && fileSize < samples.size() * sizeof(float) / 2 + 16384;
+  std::filesystem::remove_all(directory, fileError);
+  return {{"passed", passed}, {"cacheHit", loaded}, {"waveformBins", restored->waveformMinimum.size()},
+    {"largestError", largestError}, {"fileBytes", fileSize}, {"floatBytes", samples.size() * sizeof(float)}};
 }
 
 json testTransitionFade() {
@@ -781,57 +896,75 @@ json testTransitionFade() {
   return {{"passed", passed}, {"fadeFrames", fadeFrames}};
 }
 
-// Decodes one track (or reads it from the analysis cache). Pitch and tempo are applied later,
-// once for the whole song.
-std::shared_ptr<AudioTrack> decodeTrack(const json& request, unsigned int targetRate, const std::string& cacheDirectory) {
-  const std::string path = request.at("path").get<std::string>();
-  const std::string name = request.value("name", path);
+std::vector<float> decodeAudioFile(const std::string& path, const std::string& name, unsigned int targetRate) {
+  ma_decoder_config config = ma_decoder_config_init(ma_format_f32, kChannels, targetRate);
+  ma_decoder decoder{};
+#ifdef _WIN32
+  const std::filesystem::path audioPath = std::filesystem::u8path(path);
+  ma_result result = ma_decoder_init_file_w(audioPath.c_str(), &config, &decoder);
+#else
+  ma_result result = ma_decoder_init_file(path.c_str(), &config, &decoder);
+#endif
+  if (result != MA_SUCCESS) {
+    throw std::runtime_error("No se pudo decodificar «" + name + "» (" + ma_result_description(result) + ").");
+  }
+
+  ma_uint64 frameCount = 0;
+  result = ma_decoder_get_length_in_pcm_frames(&decoder, &frameCount);
+  if (result != MA_SUCCESS || frameCount == 0 || frameCount > static_cast<ma_uint64>(INT_MAX / kChannels)) {
+    ma_decoder_uninit(&decoder);
+    throw std::runtime_error("La duración de «" + name + "» no es válida.");
+  }
+
+  std::vector<float> samples(static_cast<size_t>(frameCount) * kChannels);
+  ma_uint64 framesRead = 0;
+  result = ma_decoder_read_pcm_frames(&decoder, samples.data(), frameCount, &framesRead);
+  ma_decoder_uninit(&decoder);
+  if (result != MA_SUCCESS || framesRead == 0) {
+    throw std::runtime_error("No se pudo leer el audio de «" + name + "».");
+  }
+  samples.resize(static_cast<size_t>(framesRead) * kChannels);
+  return samples;
+}
+
+std::shared_ptr<AudioTrack> makeTrack(const json& request) {
   auto track = std::make_shared<AudioTrack>();
+  track->path = request.at("path").get<std::string>();
+  track->name = request.value("name", track->path);
   track->id = request.value("id", std::string{});
-  track->name = name;
+  track->cacheKey = request.value("cacheKey", std::string{});
   track->volume.store(request.value("volume", 1.0F));
   track->pan.store(request.value("pan", 0.0F));
   track->outputChannel.store(request.value("outputChannel", -1));
   track->pitchEnabled = request.value("pitchEnabled", true);
-  const std::string cacheKey = request.value("cacheKey", std::string{});
-  const bool cacheHit = readTrackCache(*track, cacheDirectory, cacheKey, targetRate);
-  if (!cacheHit) {
-    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, kChannels, targetRate);
-    ma_decoder decoder{};
-#ifdef _WIN32
-    const std::filesystem::path audioPath = std::filesystem::u8path(path);
-    ma_result result = ma_decoder_init_file_w(audioPath.c_str(), &config, &decoder);
-#else
-    ma_result result = ma_decoder_init_file(path.c_str(), &config, &decoder);
-#endif
-    if (result != MA_SUCCESS) {
-      throw std::runtime_error("No se pudo decodificar «" + name + "» (" + ma_result_description(result) + ").");
-    }
-
-    ma_uint64 frameCount = 0;
-    result = ma_decoder_get_length_in_pcm_frames(&decoder, &frameCount);
-    if (result != MA_SUCCESS || frameCount == 0 || frameCount > static_cast<ma_uint64>(INT_MAX / kChannels)) {
-      ma_decoder_uninit(&decoder);
-      throw std::runtime_error("La duración de «" + name + "» no es válida.");
-    }
-
-    track->samples.resize(static_cast<size_t>(frameCount) * kChannels);
-    ma_uint64 framesRead = 0;
-    result = ma_decoder_read_pcm_frames(&decoder, track->samples.data(), frameCount, &framesRead);
-    ma_decoder_uninit(&decoder);
-    if (result != MA_SUCCESS || framesRead == 0) {
-      throw std::runtime_error("No se pudo leer el audio de «" + name + "».");
-    }
-    track->samples.resize(static_cast<size_t>(framesRead) * kChannels);
-    const auto estimate = analyzeTempo(track->samples, targetRate);
-    track->analyzedBpm = estimate.bpm;
-    track->tempoConfidence = estimate.confidence;
-    auto waveform = makeWaveform(track->samples);
-    track->waveformMinimum = std::move(waveform.minimum);
-    track->waveformMaximum = std::move(waveform.maximum);
-    writeTrackCache(*track, cacheDirectory, cacheKey, targetRate, track->cacheWarning);
-  }
   return track;
+}
+
+// Decodes a track from its file, analyzes it and stores the decoded audio in the cache.
+// Returns the float audio for any key or tempo change that still has to be applied.
+std::vector<float> decodeAndAnalyze(AudioTrack& track, unsigned int sampleRate, const std::string& cacheDirectory) {
+  std::vector<float> samples = decodeAudioFile(track.path, track.name, sampleRate);
+  const auto estimate = analyzeTempo(samples, sampleRate);
+  track.analyzedBpm = estimate.bpm;
+  track.tempoConfidence = estimate.confidence;
+  auto waveform = makeWaveform(samples);
+  track.waveformMinimum = std::move(waveform.minimum);
+  track.waveformMaximum = std::move(waveform.maximum);
+  track.pcm = quantizePcm(samples);
+  track.cacheHit = false;
+  writeTrackCache(track, cacheDirectory, CacheVariant{}, sampleRate, track.cacheWarning);
+  return samples;
+}
+
+// The decoded audio of a track as float, from the cache when it is there.
+std::vector<float> loadDecodedSamples(AudioTrack& track, unsigned int sampleRate, const std::string& cacheDirectory) {
+  if (readTrackCache(track, cacheDirectory, CacheVariant{}, sampleRate, CacheRead::kAudio)) {
+    std::vector<float> samples = pcmToFloat(track.pcm);
+    track.pcm = PcmAudio{};
+    track.cacheHit = false;
+    return samples;
+  }
+  return decodeAndAnalyze(track, sampleRate, cacheDirectory);
 }
 
 // A song decoded and processed for one key and sample rate, ready to start instantly.
@@ -870,10 +1003,19 @@ std::string processingKey(const json& request, unsigned int sampleRate) {
   return key.dump();
 }
 
-void parallelFor(size_t count, const std::function<void(size_t)>& task, const std::function<bool()>& cancelled) {
+// Loading runs below normal priority so it never competes with the audio or the interface.
+void lowerThreadPriority() {
+#ifdef _WIN32
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
+
+void parallelFor(size_t count, const std::function<void(size_t)>& task, const std::function<bool()>& cancelled,
+                 unsigned int maxWorkers) {
   if (count == 0) return;
   const unsigned int hardware = std::max(1U, std::thread::hardware_concurrency());
-  const size_t workerCount = std::min<size_t>(count, std::clamp(hardware > 2 ? hardware - 1 : 1U, 1U, 4U));
+  const unsigned int limit = std::max(1U, maxWorkers);
+  const size_t workerCount = std::min<size_t>(count, std::clamp(hardware > 2 ? hardware - 1 : 1U, 1U, limit));
   std::atomic<size_t> next{0};
   std::exception_ptr failure;
   std::mutex failureMutex;
@@ -895,14 +1037,19 @@ void parallelFor(size_t count, const std::function<void(size_t)>& task, const st
     }
   };
   std::vector<std::thread> threads;
-  for (size_t index = 1; index < workerCount; ++index) threads.emplace_back(worker);
+  for (size_t index = 1; index < workerCount; ++index) {
+    threads.emplace_back([&worker] {
+      lowerThreadPriority();
+      worker();
+    });
+  }
   worker();
   for (auto& thread : threads) thread.join();
   if (failure) std::rethrow_exception(failure);
 }
 
 std::shared_ptr<PreparedSong> prepareSong(const json& request, unsigned int sampleRate,
-                                          const std::function<bool()>& cancelled) {
+                                          const std::function<bool()>& cancelled, unsigned int maxWorkers) {
   auto song = std::make_shared<PreparedSong>();
   song->songId = request.value("songId", std::string{});
   song->sampleRate = sampleRate;
@@ -915,40 +1062,78 @@ std::shared_ptr<PreparedSong> prepareSong(const json& request, unsigned int samp
   const bool tempoSync = request.value("tempoSync", false);
   const size_t count = trackRequests.size();
   auto tracks = std::make_shared<TrackSet>(count);
+  // Float audio of freshly decoded tracks that may still need a key or tempo change.
+  std::vector<std::vector<float>> decoded(count);
+  const auto reportWarning = [&song](AudioTrack& track) {
+    if (track.cacheWarning.empty()) return;
+    emit({{"event", "cache-warning"}, {"songId", song->songId}, {"message", track.cacheWarning}});
+    track.cacheWarning.clear();
+  };
 
-  std::atomic<size_t> decoded{0};
+  // 1. The analysis of every track, which the song's tempo ratio needs. Tracks that will play
+  //    unchanged are loaded completely here; the rest only read their analysis.
+  std::atomic<size_t> analyzed{0};
   parallelFor(count, [&](size_t index) {
-    const auto& trackRequest = trackRequests[index];
-    auto track = decodeTrack(trackRequest, sampleRate, cacheDirectory);
-    if (!track->cacheWarning.empty()) {
-      emit({{"event", "cache-warning"}, {"songId", song->songId}, {"message", track->cacheWarning}});
+    auto track = makeTrack(trackRequests[index]);
+    const bool mayChange = tempoSync || effectivePitch(semitones, track->pitchEnabled) != 0;
+    const CacheRead mode = mayChange ? CacheRead::kAnalysisOnly : CacheRead::kAudio;
+    if (!readTrackCache(*track, cacheDirectory, CacheVariant{}, sampleRate, mode)) {
+      std::vector<float> samples = decodeAndAnalyze(*track, sampleRate, cacheDirectory);
+      if (mayChange) {
+        decoded[index] = std::move(samples);
+        track->pcm = PcmAudio{};
+      }
     }
+    reportWarning(*track);
     const std::string name = track->name;
     (*tracks)[index] = std::move(track);
     emit({{"event", "preparing"}, {"songId", song->songId}, {"stage", "decode"}, {"track", name},
-      {"done", decoded.fetch_add(1) + 1}, {"total", count}});
-  }, cancelled);
+      {"done", analyzed.fetch_add(1) + 1}, {"total", count}});
+  }, cancelled, maxWorkers);
   if (cancelled()) return nullptr;
 
+  // 2. The version that plays: from the cache, or processed once and stored for next time.
   const SongTempo tempo = songTempoRatio(*tracks, targetBpm, tempoSync);
-  std::vector<size_t> toProcess;
+  std::vector<size_t> pending;
   for (size_t index = 0; index < count; ++index) {
-    if (needsProcessing(*(*tracks)[index], semitones, tempo.ratio)) toProcess.push_back(index);
+    if ((*tracks)[index]->pcm.data.empty()) pending.push_back(index);
   }
-  std::atomic<size_t> processed{0};
-  parallelFor(toProcess.size(), [&](size_t item) {
-    AudioTrack& track = *(*tracks)[toProcess[item]];
-    processSongTrack(track, semitones, tempo.ratio, sampleRate);
-    emit({{"event", "preparing"}, {"songId", song->songId}, {"stage", "pitch"}, {"track", track.name},
-      {"done", processed.fetch_add(1) + 1}, {"total", toProcess.size()}});
-  }, cancelled);
+  std::atomic<size_t> finished{0};
+  parallelFor(pending.size(), [&](size_t item) {
+    const size_t index = pending[item];
+    AudioTrack& track = *(*tracks)[index];
+    const CacheVariant variant{effectivePitch(semitones, track.pitchEnabled), tempo.ratio};
+    track.tempoSynced = std::abs(tempo.ratio - 1.0) >= 0.001;
+    std::string stage = "cache";
+    if (variant.isBase() && !decoded[index].empty()) {
+      stage = "decode";
+      track.pcm = quantizePcm(decoded[index]);
+    } else if (!readTrackCache(track, cacheDirectory, variant, sampleRate, CacheRead::kAudio)) {
+      stage = variant.isBase() ? "decode" : "pitch";
+      std::vector<float> samples = std::move(decoded[index]);
+      if (samples.empty()) samples = loadDecodedSamples(track, sampleRate, cacheDirectory);
+      if (!variant.isBase()) {
+        processSongTrack(track, samples, semitones, tempo.ratio, sampleRate);
+        auto waveform = makeWaveform(samples);
+        track.waveformMinimum = std::move(waveform.minimum);
+        track.waveformMaximum = std::move(waveform.maximum);
+        track.cacheHit = false;
+      }
+      track.pcm = quantizePcm(samples);
+      if (!variant.isBase()) writeTrackCache(track, cacheDirectory, variant, sampleRate, track.cacheWarning);
+    }
+    std::vector<float>().swap(decoded[index]);
+    reportWarning(track);
+    emit({{"event", "preparing"}, {"songId", song->songId}, {"stage", stage}, {"track", track.name},
+      {"done", finished.fetch_add(1) + 1}, {"total", pending.size()}});
+  }, cancelled, maxWorkers);
   if (cancelled()) return nullptr;
 
   song->tempoRatio = tempo.ratio;
   song->detectedBpm = tempo.detectedBpm;
   for (const auto& track : *tracks) {
     if (track->cacheHit) ++song->cachedTracks;
-    song->duration = std::max<uint64_t>(song->duration, track->samples.size() / kChannels);
+    song->duration = std::max<uint64_t>(song->duration, track->pcm.frames());
     song->waveforms.push_back({{"id", track->id}, {"name", track->name},
       {"minimum", track->waveformMinimum}, {"maximum", track->waveformMaximum}});
     song->analysis.push_back({
@@ -960,6 +1145,83 @@ std::shared_ptr<PreparedSong> prepareSong(const json& request, unsigned int samp
   }
   song->tracks = std::move(tracks);
   return song;
+}
+
+void writeTestWav(const std::filesystem::path& path, const std::vector<float>& samples) {
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  const auto write32 = [&output](uint32_t value) { output.write(reinterpret_cast<const char*>(&value), 4); };
+  const auto write16 = [&output](uint16_t value) { output.write(reinterpret_cast<const char*>(&value), 2); };
+  const auto dataBytes = static_cast<uint32_t>(samples.size() * sizeof(int16_t));
+  output.write("RIFF", 4);
+  write32(36 + dataBytes);
+  output.write("WAVEfmt ", 8);
+  write32(16);
+  write16(1);
+  write16(kChannels);
+  write32(kSampleRate);
+  write32(kSampleRate * kChannels * 2);
+  write16(kChannels * 2);
+  write16(16);
+  output.write("data", 4);
+  write32(dataBytes);
+  for (const float sample : samples) {
+    const auto value = static_cast<int16_t>(std::clamp(std::lround(sample * 32767.0F), -32767L, 32767L));
+    output.write(reinterpret_cast<const char*>(&value), sizeof(value));
+  }
+}
+
+double measuredHz(const PcmAudio& pcm) {
+  const std::vector<float> samples = pcmToFloat(pcm);
+  return static_cast<double>(countRisingCrossings(samples, 10000, 40000)) * kSampleRate / 30000.0;
+}
+
+json testTransposedCache() {
+  // A song played in another key is processed once; the next time it comes from the cache.
+  // The guide (no key change) reuses the decoded audio and gets no transposed copy.
+  eventsMuted.store(true);
+  const auto token = std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path directory = std::filesystem::temp_directory_path()
+    / ("compas-transpose-test-" + std::to_string(token));
+  std::filesystem::create_directories(directory);
+  writeTestWav(directory / "music.wav", makeSine(440.0, kSampleRate * 2));
+  writeTestWav(directory / "guide.wav", makeSine(220.0, kSampleRate * 2));
+  const std::string musicKey(64, 'b');
+  const std::string guideKey(64, 'c');
+  const json request = {
+    {"songId", "test"}, {"cacheDirectory", directory.u8string()}, {"pitchSemitones", 2},
+    {"tempoSync", false}, {"targetBpm", 120.0},
+    {"tracks", json::array({
+      {{"id", "m"}, {"name", "music"}, {"path", (directory / "music.wav").u8string()},
+        {"cacheKey", musicKey}, {"pitchEnabled", true}},
+      {{"id", "g"}, {"name", "guide"}, {"path", (directory / "guide.wav").u8string()},
+        {"cacheKey", guideKey}, {"pitchEnabled", false}}
+    })}
+  };
+  const auto never = [] { return false; };
+  const auto firstStart = std::chrono::steady_clock::now();
+  const auto first = prepareSong(request, kSampleRate, never, 2);
+  const auto secondStart = std::chrono::steady_clock::now();
+  const auto second = prepareSong(request, kSampleRate, never, 2);
+  const auto secondEnd = std::chrono::steady_clock::now();
+  const auto milliseconds = [](auto from, auto to) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+  };
+  const double musicHz = measuredHz((*second->tracks)[0]->pcm);
+  const double guideHz = measuredHz((*second->tracks)[1]->pcm);
+  const bool transposedFile = std::filesystem::exists(cacheFilePath(directory.u8string(), musicKey, CacheVariant{2, 1.0}));
+  const bool guideTransposedFile = std::filesystem::exists(cacheFilePath(directory.u8string(), guideKey, CacheVariant{2, 1.0}));
+  const bool samePlayback = (*first->tracks)[0]->pcm.data == (*second->tracks)[0]->pcm.data
+    && (*first->tracks)[1]->pcm.data == (*second->tracks)[1]->pcm.data;
+  const bool passed = first->cachedTracks == 0 && second->cachedTracks == 2
+    && samePlayback && transposedFile && !guideTransposedFile
+    && std::abs(musicHz - 493.88) < 25.0 && std::abs(guideHz - 220.0) < 15.0
+    && first->duration == second->duration && second->duration == kSampleRate * 2;
+  std::error_code fileError;
+  std::filesystem::remove_all(directory, fileError);
+  eventsMuted.store(false);
+  return {{"passed", passed}, {"firstCached", first->cachedTracks}, {"secondCached", second->cachedTracks},
+    {"musicHz", musicHz}, {"guideHz", guideHz}, {"firstMs", milliseconds(firstStart, secondStart)},
+    {"secondMs", milliseconds(secondStart, secondEnd)}};
 }
 
 void applyPendingSwap(AudioEngine& engine) {
@@ -1117,7 +1379,7 @@ int audioCallback(void* outputBuffer, void*, unsigned int frames,
 
 std::shared_ptr<TrackSet> constantTracks(float value, size_t frames) {
   auto track = std::make_shared<AudioTrack>();
-  track->samples.assign(frames * kChannels, value);
+  track->pcm = quantizePcm(std::vector<float>(frames * kChannels, value));
   return std::make_shared<TrackSet>(TrackSet{track});
 }
 
@@ -1177,11 +1439,12 @@ json testLoopCrossfade() {
   engine.sampleRate = kSampleRate;
   constexpr size_t frames = 10000;
   auto track = std::make_shared<AudioTrack>();
-  track->samples.resize(frames * kChannels);
+  std::vector<float> ramp(frames * kChannels);
   for (size_t frame = 0; frame < frames; ++frame) {
-    track->samples[frame * kChannels] = static_cast<float>(frame) / frames;
-    track->samples[frame * kChannels + 1] = static_cast<float>(frame) / frames;
+    ramp[frame * kChannels] = static_cast<float>(frame) / frames;
+    ramp[frame * kChannels + 1] = static_cast<float>(frame) / frames;
   }
+  track->pcm = quantizePcm(ramp);
   std::atomic_store(&engine.tracks, std::shared_ptr<const TrackSet>(std::make_shared<TrackSet>(TrackSet{track})));
   engine.duration.store(frames);
   engine.position.store(1700);
@@ -1270,10 +1533,10 @@ class Loader {
   Loader(const Loader&) = delete;
   Loader& operator=(const Loader&) = delete;
 
-  uint64_t submit(const json& request, unsigned int sampleRate) {
+  uint64_t submit(const json& request, unsigned int sampleRate, unsigned int workers) {
     std::lock_guard<std::mutex> lock(mutex_);
     const uint64_t id = latest_.fetch_add(1) + 1;
-    job_ = Job{id, request, sampleRate};
+    job_ = Job{id, request, sampleRate, workers};
     wake_.notify_one();
     return id;
   }
@@ -1297,9 +1560,11 @@ class Loader {
     uint64_t id{0};
     json request;
     unsigned int sampleRate{kSampleRate};
+    unsigned int workers{4};
   };
 
   void run() {
+    lowerThreadPriority();
     while (true) {
       Job job;
       {
@@ -1312,7 +1577,8 @@ class Loader {
       LoadResult result;
       result.id = job.id;
       try {
-        result.song = prepareSong(job.request, job.sampleRate, [this, id = job.id] { return latest_.load() != id; });
+        result.song = prepareSong(job.request, job.sampleRate, [this, id = job.id] { return latest_.load() != id; },
+          job.workers);
       } catch (const std::exception& error) {
         result.error = error.what();
       }
@@ -1395,6 +1661,12 @@ class EngineSession {
 
  private:
   std::string activeSongId() const { return active_ ? active_->songId : std::string{}; }
+
+  // Fewer loading threads while music plays, so a modest computer keeps headroom for the audio.
+  unsigned int loadWorkers() const {
+    if (!engine_.playing.load()) return 4U;
+    return std::clamp(std::max(1U, std::thread::hardware_concurrency()) / 2, 1U, 3U);
+  }
 
   static void validateSongRequest(const json& request) {
     const int semitones = request.value("pitchSemitones", 0);
@@ -1516,7 +1788,7 @@ class EngineSession {
     }
     // A pitch change of the current song keeps the queued next song ready.
     if (prepared_ && prepared_->songId != songId && !request.value("followPosition", false)) prepared_.reset();
-    pending_ = PendingLoad{loader_.submit(request, engine_.sampleRate), songId, key, true, request};
+    pending_ = PendingLoad{loader_.submit(request, engine_.sampleRate, loadWorkers()), songId, key, true, request};
   }
 
   void handlePrepare(const json& request) {
@@ -1542,7 +1814,7 @@ class EngineSession {
       return;
     }
     prepared_.reset();
-    pending_ = PendingLoad{loader_.submit(request, engine_.sampleRate), songId, key, false, json::object()};
+    pending_ = PendingLoad{loader_.submit(request, engine_.sampleRate, loadWorkers()), songId, key, false, json::object()};
   }
 
   void handleRelease(const json& request) {
@@ -1831,7 +2103,8 @@ int main(int argc, char** argv) {
     {"--test-song-swap", testSongSwap},
     {"--test-loop-crossfade", testLoopCrossfade},
     {"--test-declick", testDeclick},
-    {"--test-track-cache", testTrackCache}
+    {"--test-track-cache", testTrackCache},
+    {"--test-transposed-cache", testTransposedCache}
   };
   try {
     if (argc >= 2 && std::string(argv[1]) == "--list-devices") {
