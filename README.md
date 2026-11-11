@@ -2,7 +2,18 @@
 
 Reproductor multitrack local para preparar canciones y setlists.
 
-## Ejecutar en Windows
+## Usar la app en cualquier computadora
+
+No hace falta compilar nada para tocar con COMPAS:
+
+1. Descarga `Compas-Setup-<versión>-x64.exe` de la sección **Releases** del repositorio en GitHub.
+2. Ejecútalo. Como el instalador no está firmado, Windows SmartScreen puede avisar: elige «Más información» → «Ejecutar de todas formas».
+3. Instala el driver ASIO de tu interfaz de audio. Si no tiene, usa WASAPI.
+4. Para llevar un setlist, expórtalo como `.compas` y copia también la carpeta de multitracks. Al importarlo, o si la app avisa que faltan archivos, elige la carpeta donde están ahora.
+
+Visual Studio Build Tools, CMake y Node.js solo hacen falta para modificar el código (ver abajo).
+
+## Ejecutar en Windows (desarrollo)
 
 1. Instala Node.js.
 2. Instala Visual Studio Build Tools con **Desarrollo para el escritorio con C++** y CMake.
@@ -10,7 +21,8 @@ Reproductor multitrack local para preparar canciones y setlists.
 4. Ejecuta `npm start`. Esto compila el motor de audio nativo antes de abrir la aplicación.
 
 `npm run check` comprueba la sintaxis de JavaScript y compila el motor nativo.
-`npm run test:native` comprueba pitch, sincronización, ruteo, transiciones entre canciones y caché de análisis.
+`npm run test:native` comprueba pitch, sincronía de tempo opcional, protección de guías, ruteo y salidas faltantes, transiciones, bucles, fundidos de pausa y búsqueda, y caché de análisis.
+`npm run test:js` comprueba la detección de pistas guía y la relocalización de archivos movidos.
 `npm run dist:win` compila el motor y genera un instalador Windows x64 en `dist`.
 
 ## Uso inicial
@@ -19,7 +31,9 @@ Reproductor multitrack local para preparar canciones y setlists.
 - Dentro del setlist, usa **Explorar canciones** para agregar canciones de la biblioteca. Cada setlist mantiene su propia selección y orden.
 - Selecciona una canción dentro del setlist para abrir su mezcla y reproducirla. Puedes quitarla del setlist sin quitarla de la biblioteca.
 - Ordena las canciones con las flechas del detalle del setlist; esos números también permiten saltar directamente con las teclas 1–9.
-- Cambia de canción desde la cola o con las flechas del teclado. El motor prepara la siguiente mientras suena la actual y hace una transición corta entre ambas sin cerrar el dispositivo.
+- Con la música detenida, al elegir una canción (cola, flechas o números) el motor la carga en segundo plano; Espacio la inicia al instante.
+- Con la música sonando, elegir otra canción **no corta la actual**: la deja «en espera» y la precarga. Espacio (o «Iniciar ahora») la arranca con un fundido corto; Esc la cancela. Si la canción actual termina o la detienes, la que estaba en espera queda lista para Espacio.
+- El motor sigue respondiendo a Pausa, Detener y Búsqueda mientras carga otra canción.
 - El botón «Setlist actual» abre rápidamente el detalle de la lista seleccionada.
 - Usa **Exportar setlist** para guardar un archivo `.compas` con el orden, la mezcla y las rutas relativas de las pistas; al exportar, elige una carpeta raíz que contenga todos los stems. **Importar .compas** incorpora una copia del setlist y, si las pistas no se encuentran, permite elegir otra carpeta raíz conservando la estructura de subcarpetas.
 - El visor muestra picos de forma de onda por pista calculados y cacheados al decodificar el audio. Un Web Worker prepara el dibujo fuera del hilo principal; haz clic en el visor para buscar. Agrega puntos, marca inicio y fin de regiones y activa la repetición de una región.
@@ -31,10 +45,14 @@ Reproductor multitrack local para preparar canciones y setlists.
 - El motor admite audio WAV, MP3, FLAC y OGG/Vorbis. Convierte Opus, AAC/M4A o AIFF antes de importarlos.
 - También puedes crear en **Explorar** una canción solo con click y agregarla a cualquier setlist.
 - Usa reproducir, pausa, detener y la barra de posición desde la mezcla de una canción.
-- Las pistas aparecen como canales verticales; ajusta volumen, paneo, solo, mute y salida por pista. Desactiva **DSP canción** en una guía para excluirla tanto del pitch como del time-stretch. El click también permanece fuera de la cadena DSP.
+- Las pistas aparecen como canales verticales; ajusta volumen, paneo, solo, mute y salida por pista. Desactiva **DSP canción** en el click y la guía hablada para que no cambien de tono; al importar, las pistas llamadas Click, Guía, Guide, Cues o Count ya quedan protegidas (una «Voz guía» cantada sí sigue el tono). El click del metrónomo nunca cambia de tono.
+- Si una pista o el click están asignados a una salida que la interfaz conectada no tiene, suenan por el master y la app lo avisa; la asignación original se conserva para la interfaz de siempre. La interfaz se recuerda por nombre.
 - El canal **Click** aparece como otro fader y también permite elegir el master o una salida física mono/estéreo. Su nivel de salida es más fuerte y su volumen, activación y ruta se guardan por canción.
 - Usa **MASTER CANCIÓN** para el nivel de las pistas y **MASTER SETLIST** para controlar todo el audio, incluido el click, en todas las canciones de ese setlist.
-- Al reproducir, el analizador estima el BPM de cada pista y ajusta su duración al tempo de la canción sin cambiar el tono, cuando detecta un pulso fiable y el ajuste está dentro de un rango razonable. La opción **DSP canción** controla si se aplican pitch y sincronización de tempo a cada pista.
+- **Ajustar pistas al BPM** está apagado por defecto, porque los stems de un multitrack ya vienen al mismo tempo. Actívalo solo si las pistas se grabaron a otro tempo: estima un único BPM para la canción y estira todas las pistas por igual, incluidas las guías protegidas, para que no se desfasen. Diferencias menores al 1 % se consideran error de medición y no se aplican.
+- Al cambiar de tono con la música sonando, sigue sonando el tono anterior hasta que el nuevo está listo y el cambio continúa desde donde va la canción.
+- «Repetir» en una región hace el bucle dentro del motor, exacto y con un fundido de 5 ms. Pausa, Detener y los saltos también usan fundidos cortos para no generar «pops».
+- Si faltan archivos (carpeta movida, otro disco u otra computadora), aparece un aviso con **Ubicar archivos**: elige la carpeta donde están ahora y la app vuelve a enlazar cada pista por su nombre y su carpeta, sin mover ni borrar nada.
 - Elige la tonalidad destino desde la tonalidad original de la canción; el pitch se procesa para conservar la duración y sincronía.
 - Cada canción guarda su propia configuración de click: activación, BPM, compás y volumen.
 - El metrónomo de cada canción, incluida una canción solo con click, sigue hasta que pulses **Detener**.
@@ -52,7 +70,7 @@ Para continuar el proyecto desde otra PC, clona el repositorio, instala Node.js 
 
 ## Alcance actual
 
-El motor nativo usa RtAudio para ASIO/WASAPI, miniaudio para decodificar audio y Signalsmith Stretch para cambiar el pitch sin cambiar la duración. Para conservar el ruteo y los faders independientes, el pitch/time-stretch todavía se procesa por pista; el bus DSP compartido no está implementado aún. Las fuentes y licencias están en `native/vendor`; el proyecto se distribuye bajo GPLv3. El cambio de tono requiere tiempo de preparación al iniciar la canción y el consumo de CPU depende de la cantidad de pistas.
+El motor nativo usa RtAudio para ASIO/WASAPI, miniaudio para decodificar audio y Signalsmith Stretch para cambiar el pitch sin cambiar la duración. Para conservar el ruteo y los faders independientes, el pitch/time-stretch todavía se procesa por pista; el bus DSP compartido no está implementado aún. Las fuentes y licencias están en `native/vendor`; el proyecto se distribuye bajo GPLv3. El cambio de tono requiere tiempo de preparación (las pistas se procesan en paralelo, en segundo plano) y el consumo de CPU depende de la cantidad de pistas. Cada canción cargada ocupa en memoria unos 23 MB por minuto por pista; con una canción sonando y otra en espera, la memoria se duplica.
 
 MIDI Learn usa Web MIDI cuando Windows y el dispositivo lo permiten; debe probarse con el controlador real. Antes de usarla en un servicio, prueba las canciones, la sincronía y los niveles con tu equipo de audio.
 

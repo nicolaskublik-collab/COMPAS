@@ -69,6 +69,15 @@
           </div>
         </header>
 
+        <div class="missing-files-banner" id="missing-files-banner" role="alert" hidden>
+          <div class="missing-files-copy">
+            <strong>Faltan archivos de audio</strong>
+            <span id="missing-files-text"></span>
+          </div>
+          <button class="button button-primary" id="locate-missing-button" type="button">Ubicar archivos</button>
+          <details class="section-help"><summary aria-label="Ayuda sobre archivos faltantes">?</summary><p>Compás nunca mueve ni borra tus pistas: solo recuerda dónde estaban. Si moviste o renombraste la carpeta de multitracks, o cambiaste de computadora o de disco, pulsa «Ubicar archivos» y elige la carpeta donde están ahora (puede ser la carpeta general de todos tus multitracks). Compás busca cada pista por su nombre y su carpeta y vuelve a enlazarla.</p></details>
+        </div>
+
         <section class="setlists-view" id="setlists-view" aria-labelledby="setlists-view-heading">
           <div class="setlists-view-topline">
             <div>
@@ -157,7 +166,7 @@
             </div>
             <details class="section-help">
               <summary aria-label="Ayuda sobre regiones y forma de onda">?</summary>
-              <p>Haz clic en la forma de onda para saltar a ese momento. Agrega puntos para volver a una parte o marca inicio y fin para crear y repetir una región.</p>
+              <p>Haz clic en la forma de onda para saltar a ese momento. Agrega puntos para volver a una parte o marca inicio y fin para crear una región. «Repetir» hace que la región suene en bucle sin cortes, exacto al final de la región; vuelve a pulsarlo para salir del bucle y seguir la canción. «Ajustar pistas al BPM» solo hace falta si las pistas se grabaron a otro tempo: estira todas por igual, incluida la guía. Déjalo apagado para multitracks normales.</p>
             </details>
             <div class="song-rhythm-controls" aria-label="Tempo y sincronización">
               <label class="rhythm-tempo-field" for="click-bpm">
@@ -175,7 +184,10 @@
                   <option value="7">7 / 8</option>
                 </select>
               </label>
-              <span class="rhythm-sync-note">Analiza y sincroniza las pistas al reproducir</span>
+              <label class="rhythm-sync-toggle" for="tempo-sync-toggle" title="Estira todas las pistas por igual hasta el BPM de la canción. Déjalo apagado si las pistas ya están a ese tempo.">
+                <input id="tempo-sync-toggle" type="checkbox" disabled>
+                <span>Ajustar pistas al BPM</span>
+              </label>
               <output class="rhythm-sync-status" data-click-status aria-live="polite">Selecciona una canción</output>
             </div>
             <div class="waveform-edit-controls" aria-label="Puntos y regiones">
@@ -194,6 +206,17 @@
               <div><h3>Regiones</h3><ul id="song-regions" aria-label="Regiones guardadas"></ul></div>
             </div>
           </section>
+
+          <div class="cue-banner" id="cue-banner" role="status" aria-live="polite" hidden>
+            <span class="cue-label">EN ESPERA</span>
+            <div class="cue-copy">
+              <strong id="cue-song-name"></strong>
+              <span id="cue-song-state">Preparando…</span>
+            </div>
+            <span class="cue-keys">Espacio la inicia · Esc cancela</span>
+            <button class="button button-primary" id="cue-start-button" type="button">Iniciar ahora</button>
+            <button class="button button-secondary" id="cue-cancel-button" type="button">Cancelar</button>
+          </div>
 
           <section class="transport-panel" aria-label="Controles de reproducción">
             <div class="transport-controls">
@@ -236,7 +259,7 @@
                 <h2>Pistas <span class="track-count" data-track-count>—</span></h2>
               </div>
             </div>
-            <details class="section-help"><summary aria-label="Ayuda sobre la mezcla de pistas">?</summary><p>Usa los faders para volumen y paneo, Solo/Mute para cada pista y Salida para enrutarla. Desactiva DSP canción en una guía para excluirla del cambio de tono y de tempo.</p></details>
+            <details class="section-help"><summary aria-label="Ayuda sobre la mezcla de pistas">?</summary><p>Usa los faders para volumen y paneo, Solo/Mute para cada pista y Salida para enrutarla. Desactiva «DSP canción» en el click y la guía hablada para que no cambien de tono; al importar, las pistas llamadas Click, Guía, Guide o Cues ya quedan protegidas. Si una salida no existe en la interfaz conectada, esa pista suena por el master y se avisa abajo. Después de mover un fader con el mouse, Espacio y las flechas siguen controlando la reproducción.</p></details>
           </div>
 
           <section id="track-list" class="track-list" aria-label="Pistas de la canción" aria-live="polite">
@@ -367,6 +390,8 @@
                   <option value="addMarker">Agregar punto</option>
                   <option value="regionStart">Marcar inicio de región</option>
                   <option value="regionEnd">Marcar fin de región</option>
+                  <option value="startCued">Iniciar canción en espera</option>
+                  <option value="cancelCue">Cancelar canción en espera</option>
                 </select>
               </div>
               <div class="midi-learn-actions">
@@ -398,6 +423,7 @@
                   <option value="next">Siguiente canción</option><option value="previous">Canción anterior</option>
                   <option value="restart">Reiniciar canción</option><option value="addMarker">Agregar punto</option>
                   <option value="regionStart">Marcar inicio de región</option><option value="regionEnd">Marcar fin de región</option>
+                  <option value="startCued">Iniciar canción en espera</option><option value="cancelCue">Cancelar canción en espera</option>
                 </select>
               </div>
               <div class="midi-learn-actions">
@@ -627,8 +653,10 @@
       <ul>
         <li><strong>Setlists:</strong> ordena las canciones con ↑/↓; usa el botón Setlist actual para volver a la lista.</li>
         <li><strong>Teclado:</strong> Espacio reproduce/pausa, las flechas recorren canciones y 1–9 selecciona su número. Puedes personalizar acciones con Key Learn.</li>
-        <li><strong>Forma de onda:</strong> haz clic para buscar, crea puntos y regiones, y activa Repetir para practicar una sección.</li>
-        <li><strong>Tonalidad:</strong> elige un tono destino. Las pistas protegidas y el click mantienen su pitch.</li>
+        <li><strong>Canción en espera:</strong> con música sonando, las flechas, los números o un clic en la lista no cortan la canción actual: dejan la elegida «en espera» y la preparan. Espacio (o «Iniciar ahora») la arranca con un fundido corto; Esc la cancela. Si la canción actual termina o la detienes, la que estaba en espera queda lista y arranca con Espacio.</li>
+        <li><strong>Forma de onda:</strong> haz clic para buscar, crea puntos y regiones, y activa Repetir para que una región suene en bucle sin cortes.</li>
+        <li><strong>Tonalidad:</strong> elige un tono destino. Si la música está sonando, sigue el tono anterior hasta que el nuevo está listo y cambia sin volver atrás. Las pistas protegidas y el click mantienen su pitch.</li>
+        <li><strong>Otra computadora:</strong> si faltan archivos aparece un aviso con «Ubicar archivos». Si la interfaz tiene menos salidas, las pistas sin salida suenan por el master.</li>
         <li><strong>Audio:</strong> elige dispositivo, frecuencia y búfer en Configuración. Si escuchas cortes, prueba aumentar el búfer.</li>
       </ul>
     </dialog>

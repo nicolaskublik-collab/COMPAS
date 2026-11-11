@@ -33,6 +33,9 @@ jobs:
       - name: Test audio engine
         run: npm run test:native
 
+      - name: Test library helpers
+        run: npm run test:js
+
       - name: Build Windows installer
         run: npm run dist:win
 

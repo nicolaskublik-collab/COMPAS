@@ -14,12 +14,18 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -28,6 +34,21 @@
 using json = nlohmann::json;
 constexpr unsigned int kSampleRate = 48000;
 constexpr unsigned int kChannels = 2;
+
+// Tempo sync is opt-in per song. When it is on, every track of the song shares one ratio,
+// and differences under kTempoDeadband are treated as detector error, not as a tempo change.
+constexpr double kTempoDeadband = 0.01;
+constexpr double kTempoMinConfidence = 0.3;
+constexpr double kTempoMinRatio = 0.75;
+constexpr double kTempoMaxRatio = 1.5;
+
+// Short gain ramps that remove audible clicks on pause, stop, seek and loop jumps.
+constexpr unsigned int kDeclickMilliseconds = 6;
+constexpr unsigned int kLoopFadeMilliseconds = 5;
+constexpr int kTransportNone = 0;
+constexpr int kTransportPause = 1;
+constexpr int kTransportStop = 2;
+constexpr int kTransportSeek = 3;
 
 struct AudioTrack {
   std::string id;
@@ -63,14 +84,30 @@ struct TransitionDeck {
   std::atomic<uint64_t> fadeRemaining{0};
 };
 
+// Everything that changes when a new song starts. The audio callback applies it at the start
+// of a buffer, so the old song never plays at the new song's position (or the other way round).
+struct SongSwap {
+  std::shared_ptr<const TrackSet> tracks;
+  std::shared_ptr<TransitionDeck> outgoing;
+  uint64_t startFrame{0};
+  uint64_t duration{0};
+  float masterVolume{1.0F};
+  float setlistVolume{1.0F};
+  bool clickEnabled{false};
+  float clickVolume{0.6F};
+  int clickOutputChannel{-1};
+  double clickBpm{120.0};
+  int clickBeats{4};
+};
+
 struct AudioEngine {
   std::shared_ptr<const TrackSet> tracks{std::make_shared<const TrackSet>()};
   std::vector<std::shared_ptr<const TrackSet>> retiredTrackSets;
   std::shared_ptr<TransitionDeck> transition;
+  std::shared_ptr<SongSwap> pendingSwap;
   std::unique_ptr<RtAudio> audio;
   std::string api;
   unsigned int deviceId{0};
-  std::atomic<uint64_t> playbackGeneration{0};
   std::atomic<bool> playing{false};
   std::atomic<bool> finished{false};
   std::atomic<uint64_t> position{0};
@@ -82,6 +119,11 @@ struct AudioEngine {
   std::atomic<double> clickBpm{120.0};
   std::atomic<int> clickBeats{4};
   std::atomic<bool> clickEnabled{false};
+  std::atomic<uint64_t> loopStart{0};
+  std::atomic<uint64_t> loopEnd{0};
+  std::atomic<int> pendingTransport{kTransportNone};
+  std::atomic<uint64_t> pendingSeek{0};
+  std::atomic<float> rampGain{0.0F};
   unsigned int outputChannels{2};
   unsigned int sampleRate{kSampleRate};
   unsigned int bufferFrames{512};
@@ -165,6 +207,7 @@ TempoEstimate analyzeTempo(const std::vector<float>& samples, unsigned int sampl
   size_t bestLag = 0;
   const size_t shortestLag = envelopeRate * 60 / 200;
   const size_t longestLag = envelopeRate * 60 / 55;
+  std::vector<double> scores(longestLag + 2, -1.0);
   for (size_t lag = shortestLag; lag <= longestLag && lag < windowCount / 3; ++lag) {
     double cross = 0.0;
     double firstEnergy = 0.0;
@@ -178,13 +221,27 @@ TempoEstimate analyzeTempo(const std::vector<float>& samples, unsigned int sampl
     }
     const double denominator = std::sqrt(firstEnergy * secondEnergy);
     const double score = denominator > 0.0 ? cross / denominator : 0.0;
+    scores[lag] = score;
     if (score > bestScore) {
       bestScore = score;
       bestLag = lag;
     }
   }
   if (bestLag == 0 || bestScore < 0.12) return {0.0, bestScore};
-  return {static_cast<double>(envelopeRate * 60) / bestLag, bestScore};
+
+  // Refine the peak between neighbouring lags. Without this the estimate can only take
+  // values of 6000 / integer (72 BPM is read as 72.29 or 71.43).
+  double refinedLag = static_cast<double>(bestLag);
+  if (bestLag > shortestLag && bestLag + 1 < scores.size()
+      && scores[bestLag - 1] >= 0.0 && scores[bestLag + 1] >= 0.0) {
+    const double before = scores[bestLag - 1];
+    const double after = scores[bestLag + 1];
+    const double curvature = before - 2.0 * bestScore + after;
+    if (curvature < 0.0) {
+      refinedLag += std::clamp(0.5 * (before - after) / curvature, -0.5, 0.5);
+    }
+  }
+  return {static_cast<double>(envelopeRate * 60) / refinedLag, bestScore};
 }
 
 void processTrack(AudioTrack& track, int semitones, double durationRatio, unsigned int sampleRate) {
@@ -222,27 +279,50 @@ void processTrack(AudioTrack& track, int semitones, double durationRatio, unsign
   }
 }
 
+size_t countRisingCrossings(const std::vector<float>& samples, size_t startFrame, size_t endFrame) {
+  size_t crossings = 0;
+  for (size_t frame = startFrame + 1; frame < endFrame && frame * kChannels < samples.size(); ++frame) {
+    if (samples[(frame - 1) * kChannels] <= 0.0F && samples[frame * kChannels] > 0.0F) ++crossings;
+  }
+  return crossings;
+}
+
+void fillSine(AudioTrack& track, double frequency, size_t frames) {
+  track.samples.resize(frames * kChannels);
+  for (size_t frame = 0; frame < frames; ++frame) {
+    const float sample = static_cast<float>(std::sin(6.283185307179586 * frequency * frame / kSampleRate));
+    track.samples[frame * kChannels] = sample;
+    track.samples[frame * kChannels + 1] = sample;
+  }
+}
+
+std::vector<float> makePulseTrain(double bpm, double seconds) {
+  const size_t frames = static_cast<size_t>(kSampleRate * seconds);
+  std::vector<float> samples(frames * kChannels);
+  const double beatFrames = kSampleRate * 60.0 / bpm;
+  for (size_t frame = 0; frame < frames; ++frame) {
+    float sample = static_cast<float>(0.15 * std::sin(6.283185307179586 * 440.0 * frame / kSampleRate));
+    const double frameInBeat = std::fmod(static_cast<double>(frame), beatFrames);
+    if (frameInBeat < kSampleRate / 20.0) {
+      const float envelope = static_cast<float>(std::exp(-20.0 * frameInBeat / kSampleRate));
+      sample += envelope * static_cast<float>(std::sin(6.283185307179586 * 900.0 * frame / kSampleRate));
+    }
+    samples[frame * kChannels] = sample;
+    samples[frame * kChannels + 1] = sample;
+  }
+  return samples;
+}
+
 json testPitchShift() {
   AudioTrack testTrack;
   constexpr double inputFrequency = 440.0;
   constexpr size_t frames = kSampleRate;
-  testTrack.samples.resize(frames * kChannels);
-  for (size_t frame = 0; frame < frames; ++frame) {
-    const float sample = static_cast<float>(std::sin(6.283185307179586 * inputFrequency * frame / kSampleRate));
-    testTrack.samples[frame * kChannels] = sample;
-    testTrack.samples[frame * kChannels + 1] = sample;
-  }
+  fillSine(testTrack, inputFrequency, frames);
   processTrack(testTrack, 12, 1.0, kSampleRate);
-  size_t crossings = 0;
   constexpr size_t startFrame = 10000;
   constexpr size_t endFrame = 40000;
-  for (size_t frame = startFrame + 1; frame < endFrame; ++frame) {
-    if (testTrack.samples[(frame - 1) * kChannels] <= 0.0F
-        && testTrack.samples[frame * kChannels] > 0.0F) {
-      ++crossings;
-    }
-  }
-  const double measuredFrequency = static_cast<double>(crossings) * kSampleRate / (endFrame - startFrame);
+  const double measuredFrequency = static_cast<double>(countRisingCrossings(testTrack.samples, startFrame, endFrame))
+    * kSampleRate / (endFrame - startFrame);
   return {
     {"passed", std::abs(measuredFrequency - 880.0) < 40.0 && testTrack.samples.size() == frames * kChannels},
     {"inputHz", inputFrequency},
@@ -255,34 +335,18 @@ json testPitchShift() {
 json testTempoSync() {
   AudioTrack testTrack;
   constexpr double sourceBpm = 100.0;
-  constexpr size_t inputFrames = kSampleRate * 10;
-  testTrack.samples.resize(inputFrames * kChannels);
-  const size_t beatFrames = static_cast<size_t>(kSampleRate * 60.0 / sourceBpm);
-  for (size_t frame = 0; frame < inputFrames; ++frame) {
-    float sample = static_cast<float>(0.15 * std::sin(6.283185307179586 * 440.0 * frame / kSampleRate));
-    const size_t frameInBeat = frame % beatFrames;
-    if (frameInBeat < kSampleRate / 20) {
-      const float envelope = static_cast<float>(std::exp(-20.0 * frameInBeat / kSampleRate));
-      sample += envelope * static_cast<float>(std::sin(6.283185307179586 * 900.0 * frame / kSampleRate));
-    }
-    testTrack.samples[frame * kChannels] = sample;
-    testTrack.samples[frame * kChannels + 1] = sample;
-  }
+  testTrack.samples = makePulseTrain(sourceBpm, 10.0);
+  const size_t inputFrames = testTrack.samples.size() / kChannels;
 
   const auto estimate = analyzeTempo(testTrack.samples, kSampleRate);
-  processTrack(testTrack, 0, estimate.bpm / 120.0, kSampleRate);
-  const size_t expectedFrames = static_cast<size_t>(std::llround(inputFrames * sourceBpm / 120.0));
-  size_t crossings = 0;
+  const double ratio = estimate.bpm / 120.0;
+  processTrack(testTrack, 0, ratio, kSampleRate);
+  const size_t expectedFrames = static_cast<size_t>(std::llround(inputFrames * ratio));
   constexpr size_t measurementStart = kSampleRate / 10;
   constexpr size_t measurementEnd = kSampleRate / 3;
-  for (size_t frame = measurementStart + 1; frame < measurementEnd; ++frame) {
-    if (testTrack.samples[(frame - 1) * kChannels] <= 0.0F
-        && testTrack.samples[frame * kChannels] > 0.0F) {
-      ++crossings;
-    }
-  }
-  const double measuredFrequency = static_cast<double>(crossings) * kSampleRate / (measurementEnd - measurementStart);
-  const bool passed = std::abs(estimate.bpm - sourceBpm) < 3.0
+  const double measuredFrequency = static_cast<double>(countRisingCrossings(testTrack.samples, measurementStart, measurementEnd))
+    * kSampleRate / (measurementEnd - measurementStart);
+  const bool passed = std::abs(estimate.bpm - sourceBpm) < 1.0
     && estimate.confidence >= 0.12
     && std::abs(measuredFrequency - 440.0) < 40.0
     && testTrack.samples.size() / kChannels == expectedFrames;
@@ -302,9 +366,50 @@ int effectivePitch(int semitones, bool enabled) {
   return enabled ? semitones : 0;
 }
 
-double effectiveDurationRatio(double durationRatio, bool dspEnabled) {
-  return dspEnabled ? durationRatio : 1.0;
+struct SongTempo {
+  double ratio{1.0};
+  double detectedBpm{0.0};
+};
+
+// One ratio for the whole song: the median of the confident per-track estimates, folded into
+// the target's octave. Applying a separate ratio per track would make the stems drift apart.
+SongTempo songTempoRatio(const TrackSet& tracks, double targetBpm, bool tempoSync) {
+  SongTempo result;
+  if (!tempoSync || !std::isfinite(targetBpm) || targetBpm < 30.0 || targetBpm > 300.0) return result;
+  std::vector<double> estimates;
+  for (const auto& track : tracks) {
+    if (!track || !std::isfinite(track->analyzedBpm) || track->analyzedBpm <= 0.0
+        || track->tempoConfidence < kTempoMinConfidence) continue;
+    double bpm = track->analyzedBpm;
+    while (bpm > targetBpm * 1.41) bpm /= 2.0;
+    while (bpm < targetBpm * 0.71) bpm *= 2.0;
+    estimates.push_back(bpm);
+  }
+  if (estimates.empty()) return result;
+  std::sort(estimates.begin(), estimates.end());
+  const size_t middle = estimates.size() / 2;
+  result.detectedBpm = estimates.size() % 2 == 1
+    ? estimates[middle]
+    : (estimates[middle - 1] + estimates[middle]) / 2.0;
+  const double ratio = result.detectedBpm / targetBpm;
+  if (ratio >= kTempoMinRatio && ratio <= kTempoMaxRatio && std::abs(ratio - 1.0) >= kTempoDeadband) {
+    result.ratio = ratio;
+  }
+  return result;
 }
+
+bool needsProcessing(const AudioTrack& track, int semitones, double ratio) {
+  return effectivePitch(semitones, track.pitchEnabled) != 0 || std::abs(ratio - 1.0) >= 0.001;
+}
+
+// Pitch only reaches tracks with "DSP canción" on; the tempo ratio reaches every track so a
+// protected guide stays in time with the music.
+void processSongTrack(AudioTrack& track, int semitones, double ratio, unsigned int sampleRate) {
+  processTrack(track, effectivePitch(semitones, track.pitchEnabled), ratio, sampleRate);
+  track.tempoSynced = std::abs(ratio - 1.0) >= 0.001;
+}
+
+int safeRoute(int route, unsigned int outputChannels);
 
 void addRoutedClick(float* output, unsigned int outputChannels, int route, float sample) {
   if (route >= 0) {
@@ -327,6 +432,11 @@ int routedChannelCount(int route) {
   if (route >= 0) return route + 1;
   if (route <= -2) return -route;
   return 2;
+}
+
+// A route the current interface cannot play goes to the master instead of silencing the track.
+int safeRoute(int route, unsigned int outputChannels) {
+  return routedChannelCount(route) > static_cast<int>(outputChannels) ? -1 : route;
 }
 
 void mixTrackFrame(float* output, unsigned int outputChannels, const AudioTrack& track,
@@ -373,37 +483,27 @@ float transitionFadeGain(uint64_t remaining, uint64_t frameOffset, uint64_t tota
 }
 
 json testPitchProtection() {
-  AudioTrack testTrack;
-  testTrack.pitchEnabled = false;
+  // A protected guide keeps its pitch but still follows the song's shared tempo ratio.
+  AudioTrack guide;
+  guide.pitchEnabled = false;
   constexpr double inputFrequency = 440.0;
   constexpr size_t frames = kSampleRate;
-  testTrack.samples.resize(frames * kChannels);
-  for (size_t frame = 0; frame < frames; ++frame) {
-    const float sample = static_cast<float>(std::sin(6.283185307179586 * inputFrequency * frame / kSampleRate));
-    testTrack.samples[frame * kChannels] = sample;
-    testTrack.samples[frame * kChannels + 1] = sample;
-  }
+  fillSine(guide, inputFrequency, frames);
   constexpr double durationRatio = 0.9;
-  processTrack(testTrack, effectivePitch(12, testTrack.pitchEnabled),
-    effectiveDurationRatio(durationRatio, testTrack.pitchEnabled), kSampleRate);
-  size_t crossings = 0;
+  processSongTrack(guide, 12, durationRatio, kSampleRate);
   constexpr size_t startFrame = 10000;
   constexpr size_t endFrame = 40000;
-  for (size_t frame = startFrame + 1; frame < endFrame; ++frame) {
-    if (testTrack.samples[(frame - 1) * kChannels] <= 0.0F
-        && testTrack.samples[frame * kChannels] > 0.0F) {
-      ++crossings;
-    }
-  }
-  const double measuredFrequency = static_cast<double>(crossings) * kSampleRate / (endFrame - startFrame);
+  const double measuredFrequency = static_cast<double>(countRisingCrossings(guide.samples, startFrame, endFrame))
+    * kSampleRate / (endFrame - startFrame);
+  const size_t expectedFrames = static_cast<size_t>(std::llround(frames * durationRatio));
   return {
     {"passed", std::abs(measuredFrequency - inputFrequency) < 20.0
-      && testTrack.samples.size() == frames * kChannels},
+      && guide.samples.size() == expectedFrames * kChannels},
     {"inputHz", inputFrequency},
     {"outputHz", measuredFrequency},
     {"inputFrames", frames},
-    {"outputFrames", testTrack.samples.size() / kChannels},
-    {"expectedFrames", frames}
+    {"outputFrames", guide.samples.size() / kChannels},
+    {"expectedFrames", expectedFrames}
   };
 }
 
@@ -420,6 +520,62 @@ json testClickRouting() {
   const bool masterPassed = output[0] == 0.5F && output[1] == 0.5F
     && routedChannelCount(4) == 5 && routedChannelCount(-4) == 4;
   return {{"passed", monoPassed && stereoPassed && masterPassed}};
+}
+
+json testTempoSyncOptIn() {
+  // Two stems of the same 72 BPM song, read by the detector as slightly different tempos.
+  TrackSet tracks;
+  for (const double bpm : {72.29, 71.43}) {
+    auto track = std::make_shared<AudioTrack>();
+    track->analyzedBpm = bpm;
+    track->tempoConfidence = 0.9;
+    tracks.push_back(track);
+  }
+  const SongTempo off = songTempoRatio(tracks, 72.0, false);
+  const SongTempo nearTarget = songTempoRatio(tracks, 72.0, true);
+  const SongTempo realChange = songTempoRatio(tracks, 60.0, true);
+  const auto pulse = analyzeTempo(makePulseTrain(72.0, 30.0), kSampleRate);
+  const bool passed = off.ratio == 1.0
+    && nearTarget.ratio == 1.0
+    && std::abs(realChange.ratio - 71.86 / 60.0) < 0.01
+    && std::abs(pulse.bpm - 72.0) < 0.5;
+  return {
+    {"passed", passed},
+    {"ratioWhenOff", off.ratio},
+    {"ratioWithinDeadband", nearTarget.ratio},
+    {"ratioForRealChange", realChange.ratio},
+    {"pulseBpm", pulse.bpm}
+  };
+}
+
+json testSharedTempoRatio() {
+  AudioTrack music;
+  AudioTrack guide;
+  guide.pitchEnabled = false;
+  constexpr size_t frames = kSampleRate;
+  fillSine(music, 440.0, frames);
+  fillSine(guide, 440.0, frames);
+  constexpr double ratio = 0.9;
+  processSongTrack(music, 12, ratio, kSampleRate);
+  processSongTrack(guide, 12, ratio, kSampleRate);
+  const double musicHz = static_cast<double>(countRisingCrossings(music.samples, 10000, 40000)) * kSampleRate / 30000.0;
+  const double guideHz = static_cast<double>(countRisingCrossings(guide.samples, 10000, 40000)) * kSampleRate / 30000.0;
+  const bool passed = music.samples.size() == guide.samples.size()
+    && std::abs(musicHz - 880.0) < 40.0
+    && std::abs(guideHz - 440.0) < 20.0
+    && music.tempoSynced && guide.tempoSynced;
+  return {{"passed", passed}, {"musicHz", musicHz}, {"guideHz", guideHz},
+    {"musicFrames", music.samples.size() / kChannels}, {"guideFrames", guide.samples.size() / kChannels}};
+}
+
+json testRouteFallback() {
+  const bool passed = safeRoute(5, 2) == -1
+    && safeRoute(-4, 2) == -1
+    && safeRoute(1, 2) == 1
+    && safeRoute(-2, 2) == -2
+    && safeRoute(-1, 2) == -1
+    && safeRoute(7, 8) == 7;
+  return {{"passed", passed}};
 }
 
 constexpr size_t kWaveformBins = 1024;
@@ -625,11 +781,12 @@ json testTransitionFade() {
   return {{"passed", passed}, {"fadeFrames", fadeFrames}};
 }
 
-std::unique_ptr<AudioTrack> loadTrack(const json& request, int semitones, unsigned int targetRate,
-                                     double targetBpm, const std::string& cacheDirectory) {
+// Decodes one track (or reads it from the analysis cache). Pitch and tempo are applied later,
+// once for the whole song.
+std::shared_ptr<AudioTrack> decodeTrack(const json& request, unsigned int targetRate, const std::string& cacheDirectory) {
   const std::string path = request.at("path").get<std::string>();
   const std::string name = request.value("name", path);
-  auto track = std::make_unique<AudioTrack>();
+  auto track = std::make_shared<AudioTrack>();
   track->id = request.value("id", std::string{});
   track->name = name;
   track->volume.store(request.value("volume", 1.0F));
@@ -674,72 +831,270 @@ std::unique_ptr<AudioTrack> loadTrack(const json& request, int semitones, unsign
     track->waveformMaximum = std::move(waveform.maximum);
     writeTrackCache(*track, cacheDirectory, cacheKey, targetRate, track->cacheWarning);
   }
-  double durationRatio = 1.0;
-  if (track->pitchEnabled && track->analyzedBpm > 0.0 && targetBpm >= 30.0 && targetBpm <= 300.0) {
-    const double candidateRatio = track->analyzedBpm / targetBpm;
-    if (candidateRatio >= 0.75 && candidateRatio <= 1.5) {
-      durationRatio = candidateRatio;
-      track->tempoSynced = true;
+  return track;
+}
+
+// A song decoded and processed for one key and sample rate, ready to start instantly.
+struct PreparedSong {
+  std::string songId;
+  std::string key;
+  unsigned int sampleRate{kSampleRate};
+  std::shared_ptr<TrackSet> tracks{std::make_shared<TrackSet>()};
+  uint64_t duration{0};
+  size_t cachedTracks{0};
+  double tempoRatio{1.0};
+  double detectedBpm{0.0};
+  json waveforms = json::array();
+  json analysis = json::array();
+};
+
+std::string processingKey(const json& request, unsigned int sampleRate) {
+  const bool tempoSync = request.value("tempoSync", false);
+  json key = {
+    {"sampleRate", sampleRate},
+    {"semitones", request.value("pitchSemitones", 0)},
+    {"tempoSync", tempoSync},
+    {"targetBpm", tempoSync ? request.value("targetBpm", 120.0) : 0.0},
+    {"tracks", json::array()}
+  };
+  if (request.contains("tracks") && request.at("tracks").is_array()) {
+    for (const auto& track : request.at("tracks")) {
+      key["tracks"].push_back(json::array({
+        track.value("id", std::string{}),
+        track.value("path", std::string{}),
+        track.value("cacheKey", std::string{}),
+        track.value("pitchEnabled", true)
+      }));
     }
   }
-  processTrack(*track, effectivePitch(semitones, track->pitchEnabled),
-    effectiveDurationRatio(durationRatio, track->pitchEnabled), targetRate);
-  return track;
+  return key.dump();
+}
+
+void parallelFor(size_t count, const std::function<void(size_t)>& task, const std::function<bool()>& cancelled) {
+  if (count == 0) return;
+  const unsigned int hardware = std::max(1U, std::thread::hardware_concurrency());
+  const size_t workerCount = std::min<size_t>(count, std::clamp(hardware > 2 ? hardware - 1 : 1U, 1U, 4U));
+  std::atomic<size_t> next{0};
+  std::exception_ptr failure;
+  std::mutex failureMutex;
+  auto worker = [&] {
+    while (!cancelled()) {
+      {
+        std::lock_guard<std::mutex> lock(failureMutex);
+        if (failure) return;
+      }
+      const size_t index = next.fetch_add(1);
+      if (index >= count) return;
+      try {
+        task(index);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(failureMutex);
+        if (!failure) failure = std::current_exception();
+        return;
+      }
+    }
+  };
+  std::vector<std::thread> threads;
+  for (size_t index = 1; index < workerCount; ++index) threads.emplace_back(worker);
+  worker();
+  for (auto& thread : threads) thread.join();
+  if (failure) std::rethrow_exception(failure);
+}
+
+std::shared_ptr<PreparedSong> prepareSong(const json& request, unsigned int sampleRate,
+                                          const std::function<bool()>& cancelled) {
+  auto song = std::make_shared<PreparedSong>();
+  song->songId = request.value("songId", std::string{});
+  song->sampleRate = sampleRate;
+  song->key = processingKey(request, sampleRate);
+  const auto& trackRequests = request.at("tracks");
+  if (!trackRequests.is_array()) throw std::runtime_error("La lista de pistas no es válida.");
+  const std::string cacheDirectory = request.value("cacheDirectory", std::string{});
+  const int semitones = request.value("pitchSemitones", 0);
+  const double targetBpm = request.value("targetBpm", 120.0);
+  const bool tempoSync = request.value("tempoSync", false);
+  const size_t count = trackRequests.size();
+  auto tracks = std::make_shared<TrackSet>(count);
+
+  std::atomic<size_t> decoded{0};
+  parallelFor(count, [&](size_t index) {
+    const auto& trackRequest = trackRequests[index];
+    auto track = decodeTrack(trackRequest, sampleRate, cacheDirectory);
+    if (!track->cacheWarning.empty()) {
+      emit({{"event", "cache-warning"}, {"songId", song->songId}, {"message", track->cacheWarning}});
+    }
+    const std::string name = track->name;
+    (*tracks)[index] = std::move(track);
+    emit({{"event", "preparing"}, {"songId", song->songId}, {"stage", "decode"}, {"track", name},
+      {"done", decoded.fetch_add(1) + 1}, {"total", count}});
+  }, cancelled);
+  if (cancelled()) return nullptr;
+
+  const SongTempo tempo = songTempoRatio(*tracks, targetBpm, tempoSync);
+  std::vector<size_t> toProcess;
+  for (size_t index = 0; index < count; ++index) {
+    if (needsProcessing(*(*tracks)[index], semitones, tempo.ratio)) toProcess.push_back(index);
+  }
+  std::atomic<size_t> processed{0};
+  parallelFor(toProcess.size(), [&](size_t item) {
+    AudioTrack& track = *(*tracks)[toProcess[item]];
+    processSongTrack(track, semitones, tempo.ratio, sampleRate);
+    emit({{"event", "preparing"}, {"songId", song->songId}, {"stage", "pitch"}, {"track", track.name},
+      {"done", processed.fetch_add(1) + 1}, {"total", toProcess.size()}});
+  }, cancelled);
+  if (cancelled()) return nullptr;
+
+  song->tempoRatio = tempo.ratio;
+  song->detectedBpm = tempo.detectedBpm;
+  for (const auto& track : *tracks) {
+    if (track->cacheHit) ++song->cachedTracks;
+    song->duration = std::max<uint64_t>(song->duration, track->samples.size() / kChannels);
+    song->waveforms.push_back({{"id", track->id}, {"name", track->name},
+      {"minimum", track->waveformMinimum}, {"maximum", track->waveformMaximum}});
+    song->analysis.push_back({
+      {"id", track->id},
+      {"bpm", track->analyzedBpm},
+      {"confidence", track->tempoConfidence},
+      {"synced", track->tempoSynced}
+    });
+  }
+  song->tracks = std::move(tracks);
+  return song;
+}
+
+void applyPendingSwap(AudioEngine& engine) {
+  auto swap = std::atomic_exchange(&engine.pendingSwap, std::shared_ptr<SongSwap>{});
+  if (!swap) return;
+  const auto current = std::atomic_load(&engine.tracks);
+  if (swap->outgoing && engine.playing.load() && engine.rampGain.load() > 0.0F) {
+    swap->outgoing->tracks = current;
+    swap->outgoing->position.store(engine.position.load());
+    swap->outgoing->duration = engine.duration.load();
+    std::atomic_store(&engine.transition, swap->outgoing);
+  } else {
+    std::atomic_store(&engine.transition, std::shared_ptr<TransitionDeck>{});
+  }
+  std::atomic_store(&engine.tracks, swap->tracks);
+  engine.position.store(swap->startFrame);
+  engine.duration.store(swap->duration);
+  engine.masterVolume.store(swap->masterVolume);
+  engine.setlistVolume.store(swap->setlistVolume);
+  engine.clickEnabled.store(swap->clickEnabled);
+  engine.clickVolume.store(swap->clickVolume);
+  engine.clickOutputChannel.store(swap->clickOutputChannel);
+  engine.clickBpm.store(swap->clickBpm);
+  engine.clickBeats.store(swap->clickBeats);
+  engine.loopStart.store(0);
+  engine.loopEnd.store(0);
 }
 
 int audioCallback(void* outputBuffer, void*, unsigned int frames,
                   double, RtAudioStreamStatus, void* userData) {
   auto* engine = static_cast<AudioEngine*>(userData);
   auto* output = static_cast<float*>(outputBuffer);
-  const size_t outputSamples = static_cast<size_t>(frames) * engine->outputChannels;
-  std::fill(output, output + outputSamples, 0.0F);
-  if (!engine->playing.load()) return 0;
+  const unsigned int channels = engine->outputChannels;
+  std::fill(output, output + static_cast<size_t>(frames) * channels, 0.0F);
+  applyPendingSwap(*engine);
+  if (!engine->playing.load()) {
+    engine->rampGain.store(0.0F);
+    return 0;
+  }
 
-  const uint64_t generation = engine->playbackGeneration.load();
   const auto tracks = std::atomic_load(&engine->tracks);
   const auto transition = std::atomic_load(&engine->transition);
-  const uint64_t startFrame = engine->position.load();
   const uint64_t endFrame = engine->duration.load();
   const float master = engine->masterVolume.load();
   const float setlistMaster = engine->setlistVolume.load();
+  const bool clickEnabled = engine->clickEnabled.load();
+  const float clickVolume = engine->clickVolume.load();
+  const int clickRoute = engine->clickOutputChannel.load();
+  const double clickBpm = engine->clickBpm.load();
+  const int clickBeats = engine->clickBeats.load();
+  const unsigned int sampleRate = engine->sampleRate;
+  const uint64_t loopStart = engine->loopStart.load();
+  const uint64_t loopEnd = engine->loopEnd.load();
+  const bool looping = loopEnd > loopStart + 4;
+  const uint64_t loopFade = looping
+    ? std::max<uint64_t>(1, std::min<uint64_t>(sampleRate * kLoopFadeMilliseconds / 1000, (loopEnd - loopStart) / 4))
+    : 0;
+  const float rampStep = 1.0F / static_cast<float>(std::max(1U, sampleRate * kDeclickMilliseconds / 1000));
+  float ramp = engine->rampGain.load();
+  uint64_t position = engine->position.load();
+  int halt = kTransportNone;
+  bool reachedEnd = false;
 
-  for (unsigned int frame = 0; frame < frames && startFrame + frame < endFrame; ++frame) {
-    const uint64_t songFrame = startFrame + frame;
+  for (unsigned int frame = 0; frame < frames; ++frame) {
+    if (engine->pendingTransport.load() != kTransportNone) {
+      ramp -= rampStep;
+      if (ramp <= 0.0F) {
+        ramp = 0.0F;
+        const int action = engine->pendingTransport.exchange(kTransportNone);
+        if (action == kTransportSeek) {
+          position = std::min(engine->pendingSeek.load(), endFrame);
+        } else if (action == kTransportPause || action == kTransportStop) {
+          halt = action;
+          break;
+        }
+      }
+    } else if (ramp < 1.0F) {
+      ramp = std::min(1.0F, ramp + rampStep);
+    }
+    if (position >= endFrame) {
+      reachedEnd = true;
+      break;
+    }
+
+    float* out = output + static_cast<size_t>(frame) * channels;
+    // Inside the last few milliseconds of a loop, blend in the audio that leads into the
+    // loop start so the jump back is continuous.
+    float headWeight = 0.0F;
+    uint64_t headFrame = 0;
+    if (looping && position < loopEnd && loopEnd - position <= loopFade) {
+      const uint64_t remaining = loopEnd - position;
+      if (loopStart >= remaining) {
+        headFrame = loopStart - remaining;
+        headWeight = 1.0F - static_cast<float>(remaining) / static_cast<float>(loopFade);
+      }
+    }
+    const float tailWeight = 1.0F - headWeight;
     for (const auto& track : *tracks) {
-      mixTrackFrame(output + static_cast<size_t>(frame) * engine->outputChannels,
-        engine->outputChannels, *track, songFrame, track->volume.load() * master);
+      const float gain = track->volume.load() * master;
+      mixTrackFrame(out, channels, *track, position, gain * tailWeight);
+      if (headWeight > 0.0F) mixTrackFrame(out, channels, *track, headFrame, gain * headWeight);
     }
-
-    if (engine->clickEnabled.load()) {
-      const float click = clickSample(songFrame, engine->sampleRate, engine->clickBpm.load(),
-        engine->clickBeats.load(), engine->clickVolume.load());
-      addRoutedClick(output + static_cast<size_t>(frame) * engine->outputChannels,
-        engine->outputChannels, engine->clickOutputChannel.load(), click);
+    if (clickEnabled) {
+      float click = clickSample(position, sampleRate, clickBpm, clickBeats, clickVolume) * tailWeight;
+      if (headWeight > 0.0F) click += clickSample(headFrame, sampleRate, clickBpm, clickBeats, clickVolume) * headWeight;
+      addRoutedClick(out, channels, clickRoute, click);
     }
-    float* mixedFrame = output + static_cast<size_t>(frame) * engine->outputChannels;
-    for (unsigned int channel = 0; channel < engine->outputChannels; ++channel) {
-      mixedFrame[channel] *= setlistMaster;
-    }
+    const float outputGain = setlistMaster * ramp;
+    for (unsigned int channel = 0; channel < channels; ++channel) out[channel] *= outputGain;
 
     if (transition) {
       const uint64_t remaining = transition->fadeRemaining.load();
       const uint64_t transitionFrame = transition->position.load() + frame;
       if (remaining > frame && transitionFrame < transition->duration) {
         const uint64_t fadeTotal = static_cast<uint64_t>(transition->sampleRate) * 35 / 100;
-        const float fade = transitionFadeGain(remaining, frame, fadeTotal);
-        float* transitionOutput = output + static_cast<size_t>(frame) * engine->outputChannels;
+        const float fade = transitionFadeGain(remaining, frame, fadeTotal) * ramp;
         for (const auto& track : *transition->tracks) {
-          mixTrackFrame(transitionOutput, engine->outputChannels, *track, transitionFrame,
+          mixTrackFrame(out, channels, *track, transitionFrame,
             track->volume.load() * transition->masterVolume * fade * transition->setlistVolume);
         }
         if (transition->clickEnabled) {
           const float click = clickSample(transitionFrame, transition->sampleRate, transition->clickBpm,
             transition->clickBeats, transition->clickVolume) * fade * transition->setlistVolume;
-          addRoutedClick(transitionOutput, engine->outputChannels, transition->clickOutputChannel, click);
+          addRoutedClick(out, channels, transition->clickOutputChannel, click);
         }
       }
     }
+
+    if (looping && position + 1 == loopEnd) {
+      position = loopStart;
+    } else {
+      ++position;
+    }
   }
+  engine->rampGain.store(ramp);
   if (transition) {
     const uint64_t remaining = transition->fadeRemaining.load();
     const uint64_t consumed = std::min<uint64_t>(remaining, frames);
@@ -747,14 +1102,23 @@ int audioCallback(void* outputBuffer, void*, unsigned int frames,
     transition->fadeRemaining.store(remaining - consumed);
     if (remaining <= frames) std::atomic_store(&engine->transition, std::shared_ptr<TransitionDeck>{});
   }
-  if (generation == engine->playbackGeneration.load()) {
-    engine->position.store(std::min(startFrame + frames, endFrame));
-    if (startFrame + frames >= endFrame) {
+  if (halt != kTransportNone) {
+    engine->playing.store(false);
+    engine->position.store(halt == kTransportStop ? 0 : position);
+  } else {
+    engine->position.store(position);
+    if (reachedEnd) {
       engine->playing.store(false);
       engine->finished.store(true);
     }
   }
   return 0;
+}
+
+std::shared_ptr<TrackSet> constantTracks(float value, size_t frames) {
+  auto track = std::make_shared<AudioTrack>();
+  track->samples.assign(frames * kChannels, value);
+  return std::make_shared<TrackSet>(TrackSet{track});
 }
 
 json testDualDeckCrossfade() {
@@ -763,17 +1127,10 @@ json testDualDeckCrossfade() {
   engine.sampleRate = 1000;
   engine.duration.store(1000);
   engine.playing.store(true);
-  auto currentTrack = std::make_shared<AudioTrack>();
-  auto outgoingTrack = std::make_shared<AudioTrack>();
-  currentTrack->samples.assign(1000 * kChannels, 0.2F);
-  outgoingTrack->samples.assign(1000 * kChannels, 0.8F);
-  auto currentTracks = std::make_shared<TrackSet>();
-  currentTracks->push_back(currentTrack);
-  std::atomic_store(&engine.tracks, std::shared_ptr<const TrackSet>(currentTracks));
+  engine.rampGain.store(1.0F);
+  std::atomic_store(&engine.tracks, std::shared_ptr<const TrackSet>(constantTracks(0.2F, 1000)));
   auto outgoing = std::make_shared<TransitionDeck>();
-  auto outgoingTracks = std::make_shared<TrackSet>();
-  outgoingTracks->push_back(outgoingTrack);
-  outgoing->tracks = outgoingTracks;
+  outgoing->tracks = constantTracks(0.8F, 1000);
   outgoing->duration = 1000;
   outgoing->sampleRate = 1000;
   outgoing->fadeRemaining.store(350);
@@ -787,6 +1144,98 @@ json testDualDeckCrossfade() {
     {"firstFrame", firstFrame}, {"lastFrame", lastFrame}};
 }
 
+json testSongSwap() {
+  // Starting a new song while another plays: both change together at a buffer boundary.
+  AudioEngine engine;
+  engine.outputChannels = 2;
+  engine.sampleRate = 1000;
+  engine.duration.store(1000);
+  engine.position.store(500);
+  engine.playing.store(true);
+  engine.rampGain.store(1.0F);
+  std::atomic_store(&engine.tracks, std::shared_ptr<const TrackSet>(constantTracks(0.8F, 1000)));
+  auto swap = std::make_shared<SongSwap>();
+  swap->tracks = constantTracks(0.2F, 1000);
+  swap->duration = 1000;
+  swap->startFrame = 0;
+  swap->outgoing = std::make_shared<TransitionDeck>();
+  swap->outgoing->sampleRate = 1000;
+  swap->outgoing->fadeRemaining.store(350);
+  std::atomic_store(&engine.pendingSwap, swap);
+  std::vector<float> output(100 * kChannels, 0.0F);
+  audioCallback(output.data(), nullptr, 100, 0.0, RTAUDIO_INPUT_OVERFLOW, &engine);
+  const auto transition = std::atomic_load(&engine.transition);
+  const bool passed = std::abs(output[0] - 1.0F) < 0.001F
+    && engine.position.load() == 100
+    && transition && transition->position.load() == 600;
+  return {{"passed", passed}, {"firstFrame", output[0]}, {"position", engine.position.load()}};
+}
+
+json testLoopCrossfade() {
+  AudioEngine engine;
+  engine.outputChannels = 2;
+  engine.sampleRate = kSampleRate;
+  constexpr size_t frames = 10000;
+  auto track = std::make_shared<AudioTrack>();
+  track->samples.resize(frames * kChannels);
+  for (size_t frame = 0; frame < frames; ++frame) {
+    track->samples[frame * kChannels] = static_cast<float>(frame) / frames;
+    track->samples[frame * kChannels + 1] = static_cast<float>(frame) / frames;
+  }
+  std::atomic_store(&engine.tracks, std::shared_ptr<const TrackSet>(std::make_shared<TrackSet>(TrackSet{track})));
+  engine.duration.store(frames);
+  engine.position.store(1700);
+  engine.loopStart.store(1000);
+  engine.loopEnd.store(2000);
+  engine.playing.store(true);
+  engine.rampGain.store(1.0F);
+  std::vector<float> output(400 * kChannels, 0.0F);
+  audioCallback(output.data(), nullptr, 400, 0.0, RTAUDIO_INPUT_OVERFLOW, &engine);
+  float largestStep = 0.0F;
+  for (size_t frame = 1; frame < 400; ++frame) {
+    largestStep = std::max(largestStep, std::abs(output[frame * kChannels] - output[(frame - 1) * kChannels]));
+  }
+  const bool passed = engine.position.load() == 1100 && largestStep < 0.002F;
+  return {{"passed", passed}, {"position", engine.position.load()}, {"largestStep", largestStep}};
+}
+
+json testDeclick() {
+  AudioEngine engine;
+  engine.outputChannels = 2;
+  engine.sampleRate = kSampleRate;
+  std::atomic_store(&engine.tracks, std::shared_ptr<const TrackSet>(constantTracks(1.0F, kSampleRate)));
+  engine.duration.store(kSampleRate);
+  engine.playing.store(true);
+  engine.rampGain.store(1.0F);
+  engine.pendingTransport.store(kTransportPause);
+  std::vector<float> output(512 * kChannels, 0.0F);
+  audioCallback(output.data(), nullptr, 512, 0.0, RTAUDIO_INPUT_OVERFLOW, &engine);
+  bool decreasing = true;
+  for (size_t frame = 1; frame < 512; ++frame) {
+    if (output[frame * kChannels] > output[(frame - 1) * kChannels]) decreasing = false;
+  }
+  const bool pausePassed = output[0] > 0.99F && output[0] < 1.0F && decreasing
+    && output[300 * kChannels] == 0.0F && !engine.playing.load() && engine.position.load() < 300;
+
+  // A seek fades out, jumps and fades back in without stopping.
+  engine.playing.store(true);
+  engine.position.store(0);
+  engine.rampGain.store(1.0F);
+  engine.pendingSeek.store(10000);
+  engine.pendingTransport.store(kTransportSeek);
+  std::vector<float> seekOutput(1024 * kChannels, 0.0F);
+  audioCallback(seekOutput.data(), nullptr, 1024, 0.0, RTAUDIO_INPUT_OVERFLOW, &engine);
+  float largestStep = 0.0F;
+  for (size_t frame = 1; frame < 1024; ++frame) {
+    largestStep = std::max(largestStep, std::abs(seekOutput[frame * kChannels] - seekOutput[(frame - 1) * kChannels]));
+  }
+  const uint64_t seekPosition = engine.position.load();
+  const bool seekPassed = engine.playing.load() && seekPosition > 10000 && seekPosition < 10000 + 1024
+    && largestStep < 0.01F;
+  return {{"passed", pausePassed && seekPassed}, {"pausePassed", pausePassed}, {"seekPassed", seekPassed},
+    {"seekPosition", seekPosition}, {"largestSeekStep", largestStep}};
+}
+
 void closeStream(AudioEngine& engine) {
   if (!engine.audio) return;
   try {
@@ -798,208 +1247,524 @@ void closeStream(AudioEngine& engine) {
   engine.audio.reset();
 }
 
-void startPlayback(AudioEngine& engine, const json& request) {
-  const std::string apiString = request.value("api", "asio");
-  const RtAudio::Api api = parseApi(apiString);
-  const unsigned int deviceId = request.at("deviceId").get<unsigned int>();
-  const unsigned int requestedSampleRate = request.value("sampleRate", 0U);
-  const unsigned int requestedBufferFrames = request.value("bufferFrames", 512U);
-  if (requestedSampleRate != 0
-      && requestedSampleRate != 44100 && requestedSampleRate != 48000
-      && requestedSampleRate != 88200 && requestedSampleRate != 96000) {
-    throw std::runtime_error("La frecuencia de muestreo seleccionada no está permitida.");
-  }
-  if (requestedBufferFrames != 64 && requestedBufferFrames != 128
-      && requestedBufferFrames != 256 && requestedBufferFrames != 512
-      && requestedBufferFrames != 1024 && requestedBufferFrames != 2048) {
-    throw std::runtime_error("El tamaño del búfer seleccionado no está permitido.");
-  }
-  const bool reuseStream = engine.audio
-    && engine.audio->isStreamOpen()
-    && engine.api == apiString
-    && engine.deviceId == deviceId
-    && engine.requestedSampleRate == requestedSampleRate
-    && engine.bufferFrames == requestedBufferFrames;
-  std::unique_ptr<RtAudio> nextAudio;
-  if (!reuseStream) nextAudio = std::make_unique<RtAudio>(api, [](RtAudioErrorType, const std::string&) {});
-  RtAudio* audio = reuseStream ? engine.audio.get() : nextAudio.get();
-  const auto devices = audio->getDeviceIds();
-  if (std::find(devices.begin(), devices.end(), deviceId) == devices.end()) {
-    throw std::runtime_error("El dispositivo de audio seleccionado ya no está disponible.");
-  }
+struct LoadResult {
+  uint64_t id{0};
+  std::shared_ptr<PreparedSong> song;
+  std::string error;
+};
 
-  const RtAudio::DeviceInfo device = audio->getDeviceInfo(deviceId);
-  if (device.name.empty() || device.outputChannels == 0) {
-    throw std::runtime_error("El dispositivo seleccionado no ofrece salidas de audio.");
-  }
-  const unsigned int preferredSampleRate = device.preferredSampleRate == 0 ? kSampleRate : device.preferredSampleRate;
-  const unsigned int sampleRate = requestedSampleRate == 0 ? preferredSampleRate : requestedSampleRate;
-  if (requestedSampleRate != 0 && !device.sampleRates.empty()
-      && std::find(device.sampleRates.begin(), device.sampleRates.end(), requestedSampleRate) == device.sampleRates.end()) {
-    throw std::runtime_error("El dispositivo no admite la frecuencia de muestreo seleccionada.");
-  }
-
-  const int semitones = request.value("pitchSemitones", 0);
-  const double targetBpm = request.value("targetBpm", 120.0);
-  if (!std::isfinite(targetBpm) || targetBpm < 30.0 || targetBpm > 300.0) {
-    throw std::runtime_error("El tempo objetivo de sincronización no es válido.");
-  }
-  const auto& trackRequests = request.at("tracks");
-  if (!trackRequests.is_array()) throw std::runtime_error("La lista de pistas no es válida.");
-  const std::string cacheDirectory = request.value("cacheDirectory", std::string{});
-  auto nextTracks = std::make_shared<TrackSet>();
-  nextTracks->reserve(trackRequests.size());
-  for (const auto& trackRequest : trackRequests) {
-    emit({{"event", "preparing"}, {"songId", request.value("songId", std::string{})},
-      {"track", trackRequest.value("name", "")}});
-    auto track = loadTrack(trackRequest, semitones, sampleRate, targetBpm, cacheDirectory);
-    if (!track->cacheWarning.empty()) {
-      emit({{"event", "cache-warning"}, {"songId", request.value("songId", std::string{})},
-        {"message", track->cacheWarning}});
+// Decodes and processes songs on its own thread so the transport keeps answering while a
+// song loads. Only the newest request matters: submitting a new one cancels the previous.
+class Loader {
+ public:
+  Loader() : worker_([this] { run(); }) {}
+  ~Loader() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+      latest_.fetch_add(1);
     }
-    nextTracks->emplace_back(std::move(track));
+    wake_.notify_all();
+    if (worker_.joinable()) worker_.join();
+  }
+  Loader(const Loader&) = delete;
+  Loader& operator=(const Loader&) = delete;
+
+  uint64_t submit(const json& request, unsigned int sampleRate) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t id = latest_.fetch_add(1) + 1;
+    job_ = Job{id, request, sampleRate};
+    wake_.notify_one();
+    return id;
   }
 
-  uint64_t duration = 0;
-  size_t cachedTracks = 0;
-  int requiredChannels = 2;
-  json waveforms = json::array();
-  json trackAnalysis = json::array();
-  for (const auto& track : *nextTracks) {
-    if (track->cacheHit) ++cachedTracks;
-    duration = std::max<uint64_t>(duration, track->samples.size() / kChannels);
-    const int route = track->outputChannel.load();
-    requiredChannels = std::max(requiredChannels, routedChannelCount(route));
-
-    json minimum = json::array();
-    json maximum = json::array();
-    for (const float value : track->waveformMinimum) minimum.push_back(value);
-    for (const float value : track->waveformMaximum) maximum.push_back(value);
-    waveforms.push_back({{"id", track->id}, {"name", track->name},
-      {"minimum", std::move(minimum)}, {"maximum", std::move(maximum)}});
-    trackAnalysis.push_back({
-      {"id", track->id},
-      {"bpm", track->analyzedBpm},
-      {"confidence", track->tempoConfidence},
-      {"synced", track->tempoSynced}
-    });
-  }
-  const auto click = request.value("metronome", json::object());
-  requiredChannels = std::max(requiredChannels,
-    routedChannelCount(click.value("outputChannel", -1)));
-  if (requiredChannels > static_cast<int>(device.outputChannels)) {
-    throw std::runtime_error("La asignación requiere " + std::to_string(requiredChannels)
-      + " salidas, pero el dispositivo solo ofrece " + std::to_string(device.outputChannels) + ".");
-  }
-  if (device.outputChannels < static_cast<unsigned int>(requiredChannels)) {
-    throw std::runtime_error("El número de salidas seleccionado no es válido para este dispositivo.");
+  void cancel() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    latest_.fetch_add(1);
+    job_.reset();
   }
 
-  if (reuseStream && engine.playing.load()) {
-    auto outgoing = std::make_shared<TransitionDeck>();
-    outgoing->tracks = std::atomic_load(&engine.tracks);
-    outgoing->position.store(engine.position.load());
-    outgoing->duration = engine.duration.load();
-    outgoing->masterVolume = engine.masterVolume.load();
-    outgoing->setlistVolume = engine.setlistVolume.load();
-    outgoing->clickEnabled = engine.clickEnabled.load();
-    outgoing->clickVolume = engine.clickVolume.load();
-    outgoing->clickOutputChannel = engine.clickOutputChannel.load();
-    outgoing->clickBpm = engine.clickBpm.load();
-    outgoing->clickBeats = engine.clickBeats.load();
-    outgoing->sampleRate = engine.sampleRate;
-    outgoing->fadeRemaining.store(static_cast<uint64_t>(engine.sampleRate) * 35 / 100);
-    std::atomic_store(&engine.transition, std::move(outgoing));
-  } else {
-    std::atomic_store(&engine.transition, std::shared_ptr<TransitionDeck>{});
+  bool take(LoadResult& result) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (results_.empty()) return false;
+    result = std::move(results_.front());
+    results_.pop_front();
+    return true;
   }
 
-  const bool clickOnly = request.value("clickOnly", false);
-  const uint64_t playbackDuration = clickOnly ? UINT64_MAX : duration;
-  const double startOffset = request.value("startOffsetSeconds", 0.0);
-  if (!std::isfinite(startOffset) || startOffset < 0.0) {
-    throw std::runtime_error("La posición inicial de la canción no es válida.");
+ private:
+  struct Job {
+    uint64_t id{0};
+    json request;
+    unsigned int sampleRate{kSampleRate};
+  };
+
+  void run() {
+    while (true) {
+      Job job;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        wake_.wait(lock, [this] { return stopping_ || job_.has_value(); });
+        if (stopping_) return;
+        job = std::move(*job_);
+        job_.reset();
+      }
+      LoadResult result;
+      result.id = job.id;
+      try {
+        result.song = prepareSong(job.request, job.sampleRate, [this, id = job.id] { return latest_.load() != id; });
+      } catch (const std::exception& error) {
+        result.error = error.what();
+      }
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (latest_.load() == job.id) results_.push_back(std::move(result));
+    }
   }
-  const uint64_t startFrame = static_cast<uint64_t>(startOffset * sampleRate);
 
-  if (!reuseStream) {
-    engine.playbackGeneration.fetch_add(1);
-    engine.playing.store(false);
-    std::atomic_store(&engine.transition, std::shared_ptr<TransitionDeck>{});
-    closeStream(engine);
-    engine.audio = std::move(nextAudio);
-    engine.api = apiString;
-    engine.deviceId = deviceId;
-    engine.sampleRate = sampleRate;
-    engine.bufferFrames = requestedBufferFrames;
-    engine.requestedSampleRate = requestedSampleRate;
-    engine.outputChannels = device.outputChannels;
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  std::optional<Job> job_;
+  std::deque<LoadResult> results_;
+  std::atomic<uint64_t> latest_{0};
+  bool stopping_{false};
+  std::thread worker_;
+};
+
+struct PendingLoad {
+  uint64_t jobId{0};
+  std::string songId;
+  std::string key;
+  bool playWhenReady{false};
+  json playRequest;
+};
+
+void applyTrackMix(const TrackSet& tracks, const json& values, unsigned int outputChannels) {
+  if (!values.is_array()) throw std::runtime_error("La mezcla enviada no es válida.");
+  std::map<std::string, const json*> byId;
+  for (const auto& value : values) byId[value.value("id", std::string{})] = &value;
+  for (const auto& track : tracks) {
+    const auto found = byId.find(track->id);
+    if (found == byId.end()) continue;
+    const json& value = *found->second;
+    track->volume.store(value.value("volume", 1.0F));
+    track->pan.store(value.value("pan", 0.0F));
+    track->outputChannel.store(safeRoute(value.value("outputChannel", -1), outputChannels));
+  }
+}
+
+class EngineSession {
+ public:
+  ~EngineSession() {
+    engine_.playing.store(false);
+    try {
+      closeStream(engine_);
+    } catch (const std::exception&) {
+    }
   }
 
-  auto previousTracks = std::atomic_load(&engine.tracks);
-  if (previousTracks && !previousTracks->empty()) engine.retiredTrackSets.push_back(previousTracks);
-  engine.playbackGeneration.fetch_add(1);
-  if (!reuseStream) engine.playing.store(false);
-  engine.finished.store(false);
-  engine.position.store(std::min(startFrame, playbackDuration));
-  engine.duration.store(playbackDuration);
-  engine.masterVolume.store(request.value("masterVolume", 1.0F));
-  engine.setlistVolume.store(request.value("setlistVolume", 1.0F));
-  engine.clickEnabled.store(click.value("enabled", false));
-  engine.clickVolume.store(click.value("volume", 0.6F));
-  engine.clickOutputChannel.store(click.value("outputChannel", -1));
-  engine.clickBpm.store(click.value("bpm", 120.0));
-  engine.clickBeats.store(click.value("beats", 4));
-  std::shared_ptr<const TrackSet> immutableTracks = std::move(nextTracks);
-  std::atomic_store(&engine.tracks, std::move(immutableTracks));
+  void handle(const json& request) {
+    const auto action = request.at("action").get<std::string>();
+    if (action == "play") handlePlay(request);
+    else if (action == "prepare") handlePrepare(request);
+    else if (action == "release") handleRelease(request);
+    else if (action == "pause") handlePause();
+    else if (action == "resume") handleResume();
+    else if (action == "stop") handleStop();
+    else if (action == "seek") handleSeek(request);
+    else if (action == "mix") handleMix(request);
+    else if (action == "loop") handleLoop(request);
+    else if (action == "status") handleStatus();
+    else throw std::runtime_error("Comando de audio desconocido.");
+  }
 
-  engine.retiredTrackSets.erase(std::remove_if(engine.retiredTrackSets.begin(), engine.retiredTrackSets.end(),
-    [](const auto& trackSet) { return trackSet.use_count() == 1; }), engine.retiredTrackSets.end());
+  void poll() {
+    LoadResult result;
+    while (loader_.take(result)) onLoadResult(std::move(result));
+    if (engine_.finished.exchange(false)) {
+      emit({{"event", "ended"}, {"songId", activeSongId()}});
+    }
+    engine_.retiredTrackSets.erase(std::remove_if(engine_.retiredTrackSets.begin(), engine_.retiredTrackSets.end(),
+      [](const auto& trackSet) { return trackSet.use_count() == 1; }), engine_.retiredTrackSets.end());
+  }
 
-  if (!reuseStream) {
+  void shutdown() {
+    engine_.playing.store(false);
+    loader_.cancel();
+    closeStream(engine_);
+  }
+
+ private:
+  std::string activeSongId() const { return active_ ? active_->songId : std::string{}; }
+
+  static void validateSongRequest(const json& request) {
+    const int semitones = request.value("pitchSemitones", 0);
+    if (semitones < -12 || semitones > 12) throw std::runtime_error("El cambio de tono no es válido.");
+    const double targetBpm = request.value("targetBpm", 120.0);
+    if (!std::isfinite(targetBpm) || targetBpm < 30.0 || targetBpm > 300.0) {
+      throw std::runtime_error("El tempo objetivo de sincronización no es válido.");
+    }
+    if (!request.contains("tracks") || !request.at("tracks").is_array()) {
+      throw std::runtime_error("La lista de pistas no es válida.");
+    }
+  }
+
+  // Opens the selected device, or keeps the open one when the configuration did not change.
+  // Returns false (and leaves everything alone) when a reopen would interrupt playback.
+  bool ensureStream(const json& request, bool allowInterrupt) {
+    const std::string apiString = request.value("api", "asio");
+    const RtAudio::Api api = parseApi(apiString);
+    const unsigned int deviceId = request.at("deviceId").get<unsigned int>();
+    const unsigned int requestedSampleRate = request.value("sampleRate", 0U);
+    const unsigned int requestedBufferFrames = request.value("bufferFrames", 512U);
+    if (requestedSampleRate != 0
+        && requestedSampleRate != 44100 && requestedSampleRate != 48000
+        && requestedSampleRate != 88200 && requestedSampleRate != 96000) {
+      throw std::runtime_error("La frecuencia de muestreo seleccionada no está permitida.");
+    }
+    if (requestedBufferFrames != 64 && requestedBufferFrames != 128
+        && requestedBufferFrames != 256 && requestedBufferFrames != 512
+        && requestedBufferFrames != 1024 && requestedBufferFrames != 2048) {
+      throw std::runtime_error("El tamaño del búfer seleccionado no está permitido.");
+    }
+    const bool reuse = engine_.audio
+      && engine_.audio->isStreamOpen()
+      && engine_.api == apiString
+      && engine_.deviceId == deviceId
+      && engine_.requestedSampleRate == requestedSampleRate
+      && engine_.bufferFrames == requestedBufferFrames;
+    if (reuse) return true;
+    if (!allowInterrupt && engine_.playing.load()) return false;
+
+    // Release the current device before probing the new one: ASIO loads one driver per process.
+    engine_.playing.store(false);
+    closeStream(engine_);
+    std::atomic_store(&engine_.pendingSwap, std::shared_ptr<SongSwap>{});
+    std::atomic_store(&engine_.transition, std::shared_ptr<TransitionDeck>{});
+    std::atomic_store(&engine_.tracks, std::shared_ptr<const TrackSet>(std::make_shared<TrackSet>()));
+    engine_.retiredTrackSets.clear();
+    active_.reset();
+    if (pending_) {
+      loader_.cancel();
+      pending_.reset();
+    }
+
+    auto audio = std::make_unique<RtAudio>(api, [](RtAudioErrorType, const std::string&) {});
+    const auto devices = audio->getDeviceIds();
+    if (std::find(devices.begin(), devices.end(), deviceId) == devices.end()) {
+      throw std::runtime_error("El dispositivo de audio seleccionado ya no está disponible.");
+    }
+    const RtAudio::DeviceInfo device = audio->getDeviceInfo(deviceId);
+    if (device.name.empty() || device.outputChannels == 0) {
+      throw std::runtime_error("El dispositivo seleccionado no ofrece salidas de audio.");
+    }
+    if (device.outputChannels < 2) {
+      throw std::runtime_error("El dispositivo seleccionado necesita al menos 2 salidas.");
+    }
+    const unsigned int preferredSampleRate = device.preferredSampleRate == 0 ? kSampleRate : device.preferredSampleRate;
+    const unsigned int sampleRate = requestedSampleRate == 0 ? preferredSampleRate : requestedSampleRate;
+    if (requestedSampleRate != 0 && !device.sampleRates.empty()
+        && std::find(device.sampleRates.begin(), device.sampleRates.end(), requestedSampleRate) == device.sampleRates.end()) {
+      throw std::runtime_error("El dispositivo no admite la frecuencia de muestreo seleccionada.");
+    }
+    if (prepared_ && prepared_->sampleRate != sampleRate) prepared_.reset();
+
+    engine_.audio = std::move(audio);
+    engine_.api = apiString;
+    engine_.deviceId = deviceId;
+    engine_.sampleRate = sampleRate;
+    engine_.bufferFrames = requestedBufferFrames;
+    engine_.requestedSampleRate = requestedSampleRate;
+    engine_.outputChannels = device.outputChannels;
+    engine_.position.store(0);
+    engine_.duration.store(0);
+    engine_.pendingTransport.store(kTransportNone);
+
     RtAudio::StreamParameters output;
     output.deviceId = deviceId;
-    output.nChannels = engine.outputChannels;
+    output.nChannels = engine_.outputChannels;
     output.firstChannel = 0;
     unsigned int bufferFrames = requestedBufferFrames;
-    auto result = engine.audio->openStream(&output, nullptr, RTAUDIO_FLOAT32, engine.sampleRate,
-      &bufferFrames, audioCallback, &engine);
-    if (result != RTAUDIO_NO_ERROR) throw std::runtime_error(engine.audio->getErrorText());
-    result = engine.audio->startStream();
-    if (result != RTAUDIO_NO_ERROR) throw std::runtime_error(engine.audio->getErrorText());
+    auto result = engine_.audio->openStream(&output, nullptr, RTAUDIO_FLOAT32, engine_.sampleRate,
+      &bufferFrames, audioCallback, &engine_);
+    if (result == RTAUDIO_NO_ERROR) result = engine_.audio->startStream();
+    if (result != RTAUDIO_NO_ERROR) {
+      const std::string message = engine_.audio->getErrorText();
+      engine_.audio.reset();
+      throw std::runtime_error(message.empty() ? "No se pudo abrir el dispositivo de audio." : message);
+    }
+    return true;
   }
-  engine.playing.store(true);
-  emit({{"event", "playing"}, {"durationFrames", duration},
-    {"positionFrames", engine.position.load()},
-    {"sampleRate", engine.sampleRate}, {"outputChannels", engine.outputChannels},
-    {"bufferFrames", engine.bufferFrames}, {"cachedTracks", cachedTracks},
-    {"songId", request.value("songId", std::string{})},
-    {"waveforms", std::move(waveforms)}, {"trackAnalysis", std::move(trackAnalysis)}});
-}
 
-void applyMix(AudioEngine& engine, const json& request) {
-  engine.masterVolume.store(request.value("masterVolume", engine.masterVolume.load()));
-  engine.setlistVolume.store(request.value("setlistVolume", engine.setlistVolume.load()));
-  const auto& values = request.at("tracks");
-  const auto tracks = std::atomic_load(&engine.tracks);
-  if (!values.is_array() || values.size() != tracks->size()) {
-    throw std::runtime_error("La mezcla enviada no coincide con las pistas cargadas.");
+  void handlePlay(const json& request) {
+    validateSongRequest(request);
+    ensureStream(request, true);
+    const std::string songId = request.value("songId", std::string{});
+    const std::string key = processingKey(request, engine_.sampleRate);
+    if (prepared_ && prepared_->songId == songId && prepared_->key == key) {
+      auto song = std::move(prepared_);
+      activate(song, request);
+      return;
+    }
+    if (active_ && active_->songId == songId && active_->key == key) {
+      activate(active_, request);
+      return;
+    }
+    if (pending_ && pending_->songId == songId && pending_->key == key) {
+      pending_->playWhenReady = true;
+      pending_->playRequest = request;
+      return;
+    }
+    // A pitch change of the current song keeps the queued next song ready.
+    if (prepared_ && prepared_->songId != songId && !request.value("followPosition", false)) prepared_.reset();
+    pending_ = PendingLoad{loader_.submit(request, engine_.sampleRate), songId, key, true, request};
   }
-  for (size_t index = 0; index < values.size(); ++index) {
-    (*tracks)[index]->volume.store(values[index].value("volume", 1.0F));
-    (*tracks)[index]->pan.store(values[index].value("pan", 0.0F));
-    (*tracks)[index]->outputChannel.store(values[index].value("outputChannel", -1));
+
+  void handlePrepare(const json& request) {
+    validateSongRequest(request);
+    const std::string songId = request.value("songId", std::string{});
+    if (!ensureStream(request, false)) {
+      emit({{"event", "prepare-deferred"}, {"songId", songId}});
+      return;
+    }
+    const std::string key = processingKey(request, engine_.sampleRate);
+    if (active_ && active_->songId == songId && active_->key == key) {
+      emit({{"event", "prepared"}, {"songId", songId}, {"active", true}});
+      return;
+    }
+    if (prepared_ && prepared_->songId == songId && prepared_->key == key) {
+      emit({{"event", "prepared"}, {"songId", songId}});
+      return;
+    }
+    if (pending_ && pending_->songId == songId && pending_->key == key) return;
+    if (pending_ && pending_->playWhenReady) {
+      // Never cancel a song that is about to start; the app asks again once it plays.
+      emit({{"event", "prepare-deferred"}, {"songId", songId}});
+      return;
+    }
+    prepared_.reset();
+    pending_ = PendingLoad{loader_.submit(request, engine_.sampleRate), songId, key, false, json::object()};
   }
-  const auto metronome = request.value("metronome", json::object());
-  engine.clickEnabled.store(metronome.value("enabled", engine.clickEnabled.load()));
-  engine.clickVolume.store(metronome.value("volume", engine.clickVolume.load()));
-  engine.clickOutputChannel.store(metronome.value("outputChannel", engine.clickOutputChannel.load()));
-  engine.clickBpm.store(metronome.value("bpm", engine.clickBpm.load()));
-  engine.clickBeats.store(metronome.value("beats", engine.clickBeats.load()));
-}
+
+  void handleRelease(const json& request) {
+    const std::string songId = request.value("songId", std::string{});
+    if (prepared_ && prepared_->songId == songId) prepared_.reset();
+    if (pending_ && !pending_->playWhenReady && pending_->songId == songId) {
+      loader_.cancel();
+      pending_.reset();
+    }
+  }
+
+  void onLoadResult(LoadResult result) {
+    if (!pending_ || pending_->jobId != result.id) return;
+    PendingLoad load = std::move(*pending_);
+    pending_.reset();
+    if (!result.error.empty()) {
+      emit({{"event", "error"}, {"kind", "load"}, {"songId", load.songId}, {"message", result.error},
+        {"playing", engine_.playing.load()}});
+      return;
+    }
+    if (!result.song) return;
+    if (result.song->sampleRate != engine_.sampleRate) {
+      emit({{"event", "error"}, {"kind", "load"}, {"songId", load.songId},
+        {"message", "Cambió la frecuencia de muestreo mientras se preparaba la canción. Vuelve a intentarlo."},
+        {"playing", engine_.playing.load()}});
+      return;
+    }
+    if (load.playWhenReady) {
+      try {
+        activate(result.song, load.playRequest);
+      } catch (const std::exception& error) {
+        emit({{"event", "error"}, {"kind", "load"}, {"songId", load.songId}, {"message", error.what()},
+          {"playing", engine_.playing.load()}});
+      }
+    } else {
+      prepared_ = std::move(result.song);
+      emit({{"event", "prepared"}, {"songId", load.songId}});
+    }
+  }
+
+  void activate(const std::shared_ptr<PreparedSong>& song, const json& request) {
+    if (!engine_.audio || !engine_.audio->isStreamOpen()) throw std::runtime_error("El dispositivo de audio no está abierto.");
+    if (song->sampleRate != engine_.sampleRate) throw std::runtime_error("La canción se preparó con otra frecuencia de muestreo.");
+    const unsigned int outputs = engine_.outputChannels;
+    const auto& trackValues = request.at("tracks");
+    json rerouted = json::array();
+    for (const auto& value : trackValues) {
+      const int route = value.value("outputChannel", -1);
+      if (safeRoute(route, outputs) != route) rerouted.push_back(value.value("name", std::string{}));
+    }
+    applyTrackMix(*song->tracks, trackValues, outputs);
+    const json click = request.value("metronome", json::object());
+    int clickRoute = click.value("outputChannel", -1);
+    if (safeRoute(clickRoute, outputs) != clickRoute) {
+      rerouted.push_back("Click");
+      clickRoute = -1;
+    }
+    const bool clickOnly = request.value("clickOnly", false);
+    const uint64_t playbackDuration = clickOnly ? UINT64_MAX : song->duration;
+    const double startOffset = request.value("startOffsetSeconds", 0.0);
+    if (!std::isfinite(startOffset) || startOffset < 0.0) {
+      throw std::runtime_error("La posición inicial de la canción no es válida.");
+    }
+    const bool audible = engine_.playing.load() && engine_.pendingTransport.load() == kTransportNone;
+    uint64_t startFrame = static_cast<uint64_t>(startOffset * engine_.sampleRate);
+    // A key change during playback continues from where the music is now, not from where it
+    // was when the change was requested.
+    if (request.value("followPosition", false) && audible && active_ && active_->songId == song->songId) {
+      startFrame = engine_.position.load();
+    }
+    startFrame = std::min(startFrame, playbackDuration);
+
+    auto swap = std::make_shared<SongSwap>();
+    swap->tracks = song->tracks;
+    swap->startFrame = startFrame;
+    swap->duration = playbackDuration;
+    swap->masterVolume = request.value("masterVolume", 1.0F);
+    swap->setlistVolume = request.value("setlistVolume", 1.0F);
+    swap->clickEnabled = click.value("enabled", false);
+    swap->clickVolume = click.value("volume", 0.6F);
+    swap->clickOutputChannel = clickRoute;
+    swap->clickBpm = click.value("bpm", 120.0);
+    swap->clickBeats = click.value("beats", 4);
+    if (audible) {
+      auto outgoing = std::make_shared<TransitionDeck>();
+      outgoing->masterVolume = engine_.masterVolume.load();
+      outgoing->setlistVolume = engine_.setlistVolume.load();
+      outgoing->clickEnabled = engine_.clickEnabled.load();
+      outgoing->clickVolume = engine_.clickVolume.load();
+      outgoing->clickOutputChannel = engine_.clickOutputChannel.load();
+      outgoing->clickBpm = engine_.clickBpm.load();
+      outgoing->clickBeats = engine_.clickBeats.load();
+      outgoing->sampleRate = engine_.sampleRate;
+      outgoing->fadeRemaining.store(static_cast<uint64_t>(engine_.sampleRate) * 35 / 100);
+      swap->outgoing = std::move(outgoing);
+    }
+
+    auto previous = std::atomic_load(&engine_.tracks);
+    if (previous && !previous->empty()) engine_.retiredTrackSets.push_back(previous);
+    engine_.finished.store(false);
+    engine_.pendingTransport.store(kTransportNone);
+    lastSwap_ = swap;
+    std::atomic_store(&engine_.pendingSwap, swap);
+    engine_.playing.store(true);
+    active_ = song;
+
+    emit({{"event", "playing"}, {"durationFrames", song->duration},
+      {"positionFrames", startFrame},
+      {"sampleRate", engine_.sampleRate}, {"outputChannels", engine_.outputChannels},
+      {"bufferFrames", engine_.bufferFrames}, {"cachedTracks", song->cachedTracks},
+      {"songId", song->songId}, {"tempoRatio", song->tempoRatio}, {"detectedBpm", song->detectedBpm},
+      {"rerouted", rerouted}, {"waveforms", song->waveforms}, {"trackAnalysis", song->analysis}});
+  }
+
+  void waitForTransportIdle() {
+    for (int attempt = 0; attempt < 60 && engine_.playing.load()
+         && engine_.pendingTransport.load() != kTransportNone; ++attempt) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
+  void handlePause() {
+    // A song that was about to start finishes loading but waits for Play.
+    if (pending_) pending_->playWhenReady = false;
+    if (engine_.playing.load()) {
+      if (engine_.pendingTransport.load() == kTransportSeek) waitForTransportIdle();
+      int expected = kTransportNone;
+      engine_.pendingTransport.compare_exchange_strong(expected, kTransportPause);
+    }
+    emit({{"event", "paused"}, {"positionFrames", engine_.position.load()}, {"songId", activeSongId()},
+      {"sampleRate", engine_.sampleRate}});
+  }
+
+  void handleResume() {
+    if (!engine_.audio || !engine_.audio->isStreamOpen() || !active_) {
+      throw std::runtime_error("No hay una canción preparada para reanudar.");
+    }
+    if (engine_.playing.load()) {
+      int expected = kTransportPause;
+      engine_.pendingTransport.compare_exchange_strong(expected, kTransportNone);
+    } else {
+      engine_.pendingTransport.store(kTransportNone);
+    }
+    engine_.finished.store(false);
+    engine_.playing.store(true);
+    emit({{"event", "resumed"}, {"positionFrames", engine_.position.load()}, {"songId", activeSongId()},
+      {"sampleRate", engine_.sampleRate}});
+  }
+
+  void handleStop() {
+    if (pending_) pending_->playWhenReady = false;
+    if (engine_.playing.load()) {
+      engine_.pendingTransport.store(kTransportStop);
+    } else {
+      engine_.pendingTransport.store(kTransportNone);
+      engine_.position.store(0);
+    }
+    emit({{"event", "stopped"}, {"songId", activeSongId()}});
+  }
+
+  void handleSeek(const json& request) {
+    const uint64_t target = std::min<uint64_t>(request.at("positionFrames").get<uint64_t>(), engine_.duration.load());
+    if (engine_.playing.load()) waitForTransportIdle();
+    if (engine_.playing.load()) {
+      engine_.pendingSeek.store(target);
+      engine_.pendingTransport.store(kTransportSeek);
+    } else {
+      engine_.position.store(target);
+    }
+  }
+
+  void handleMix(const json& request) {
+    const std::string songId = request.value("songId", std::string{});
+    const unsigned int outputs = engine_.outputChannels;
+    if (active_ && songId == active_->songId) {
+      engine_.masterVolume.store(request.value("masterVolume", engine_.masterVolume.load()));
+      engine_.setlistVolume.store(request.value("setlistVolume", engine_.setlistVolume.load()));
+      if (request.contains("tracks")) applyTrackMix(*active_->tracks, request.at("tracks"), outputs);
+      const auto metronome = request.value("metronome", json::object());
+      engine_.clickEnabled.store(metronome.value("enabled", engine_.clickEnabled.load()));
+      engine_.clickVolume.store(metronome.value("volume", engine_.clickVolume.load()));
+      engine_.clickOutputChannel.store(safeRoute(metronome.value("outputChannel", engine_.clickOutputChannel.load()), outputs));
+      engine_.clickBpm.store(metronome.value("bpm", engine_.clickBpm.load()));
+      engine_.clickBeats.store(metronome.value("beats", engine_.clickBeats.load()));
+    } else if (prepared_ && songId == prepared_->songId && request.contains("tracks")) {
+      applyTrackMix(*prepared_->tracks, request.at("tracks"), outputs);
+    }
+  }
+
+  void handleLoop(const json& request) {
+    if (!active_ || request.value("songId", std::string{}) != active_->songId) return;
+    if (!request.value("enabled", false)) {
+      engine_.loopEnd.store(0);
+      engine_.loopStart.store(0);
+      return;
+    }
+    const uint64_t start = request.at("startFrames").get<uint64_t>();
+    const uint64_t end = std::min<uint64_t>(request.at("endFrames").get<uint64_t>(), active_->duration);
+    if (end <= start + engine_.sampleRate / 10) {
+      throw std::runtime_error("La región es demasiado corta para repetirla.");
+    }
+    engine_.loopEnd.store(0);
+    engine_.loopStart.store(start);
+    engine_.loopEnd.store(end);
+  }
+
+  void handleStatus() {
+    emit({{"event", "status"}, {"playing", engine_.playing.load()},
+      {"positionFrames", engine_.position.load()}, {"durationFrames", engine_.duration.load()},
+      {"sampleRate", engine_.sampleRate}, {"songId", activeSongId()}});
+  }
+
+  AudioEngine engine_;
+  std::shared_ptr<PreparedSong> active_;
+  std::shared_ptr<PreparedSong> prepared_;
+  std::optional<PendingLoad> pending_;
+  std::shared_ptr<SongSwap> lastSwap_;
+  Loader loader_;
+};
 
 void runEngine() {
-  AudioEngine engine;
+  auto session = std::make_unique<EngineSession>();
   std::mutex queueMutex;
   std::queue<std::string> commands;
   std::atomic<bool> inputEnded{false};
@@ -1023,10 +1788,10 @@ void runEngine() {
         commands.pop();
       }
     }
+    session->poll();
     if (line.empty()) {
       if (inputEnded.load()) break;
-      if (engine.finished.exchange(false)) emit({{"event", "ended"}});
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
     }
 
@@ -1034,95 +1799,53 @@ void runEngine() {
     try {
       const json request = json::parse(line);
       songId = request.value("songId", std::string{});
-      const auto action = request.at("action").get<std::string>();
-      if (action == "play") {
-        startPlayback(engine, request);
-      } else if (action == "pause") {
-        engine.playing.store(false);
-        emit({{"event", "paused"}, {"positionFrames", engine.position.load()}});
-      } else if (action == "resume") {
-        if (engine.audio && engine.audio->isStreamOpen()) {
-          engine.finished.store(false);
-          engine.playing.store(true);
-          emit({{"event", "playing"}, {"positionFrames", engine.position.load()}});
-        } else {
-          throw std::runtime_error("No hay una canción preparada para reanudar.");
-        }
-      } else if (action == "stop") {
-        engine.playing.store(false);
-        engine.position.store(0);
-        emit({{"event", "stopped"}});
-      } else if (action == "seek") {
-        engine.position.store(std::min<uint64_t>(request.at("positionFrames").get<uint64_t>(), engine.duration.load()));
-      } else if (action == "mix") {
-        applyMix(engine, request);
-      } else if (action == "status") {
-        emit({{"event", "status"}, {"playing", engine.playing.load()},
-          {"positionFrames", engine.position.load()}, {"durationFrames", engine.duration.load()},
-          {"sampleRate", engine.sampleRate}});
-      } else if (action == "shutdown") {
-        break;
-      } else {
-        throw std::runtime_error("Comando de audio desconocido.");
-      }
+      if (request.at("action").get<std::string>() == "shutdown") break;
+      session->handle(request);
     } catch (const std::exception& error) {
-      emit({{"event", "error"}, {"message", error.what()},
-        {"songId", songId}});
+      emit({{"event", "error"}, {"kind", "command"}, {"message", error.what()}, {"songId", songId}});
     }
   }
 
-  engine.playing.store(false);
   try {
-    closeStream(engine);
+    session->shutdown();
   } catch (const std::exception& error) {
     emit({{"event", "error"}, {"message", error.what()}});
   }
+  session.reset();
   if (inputThread.joinable()) {
     inputThread.detach();
   }
 }
 
 int main(int argc, char** argv) {
+  const std::vector<std::pair<std::string, json (*)()>> tests = {
+    {"--test-pitch", testPitchShift},
+    {"--test-tempo-sync", testTempoSync},
+    {"--test-tempo-sync-opt-in", testTempoSyncOptIn},
+    {"--test-shared-tempo-ratio", testSharedTempoRatio},
+    {"--test-pitch-protection", testPitchProtection},
+    {"--test-click-routing", testClickRouting},
+    {"--test-route-fallback", testRouteFallback},
+    {"--test-transition-fade", testTransitionFade},
+    {"--test-dual-deck-crossfade", testDualDeckCrossfade},
+    {"--test-song-swap", testSongSwap},
+    {"--test-loop-crossfade", testLoopCrossfade},
+    {"--test-declick", testDeclick},
+    {"--test-track-cache", testTrackCache}
+  };
   try {
     if (argc >= 2 && std::string(argv[1]) == "--list-devices") {
       const std::string api = argc >= 3 ? argv[2] : "asio";
       std::cout << listDevices(api).dump() << std::endl;
       return 0;
     }
-    if (argc >= 2 && std::string(argv[1]) == "--test-pitch") {
-      const auto result = testPitchShift();
-      std::cout << result.dump() << std::endl;
-      return result.at("passed").get<bool>() ? 0 : 1;
-    }
-    if (argc >= 2 && std::string(argv[1]) == "--test-tempo-sync") {
-      const auto result = testTempoSync();
-      std::cout << result.dump() << std::endl;
-      return result.at("passed").get<bool>() ? 0 : 1;
-    }
-    if (argc >= 2 && std::string(argv[1]) == "--test-pitch-protection") {
-      const auto result = testPitchProtection();
-      std::cout << result.dump() << std::endl;
-      return result.at("passed").get<bool>() ? 0 : 1;
-    }
-    if (argc >= 2 && std::string(argv[1]) == "--test-click-routing") {
-      const auto result = testClickRouting();
-      std::cout << result.dump() << std::endl;
-      return result.at("passed").get<bool>() ? 0 : 1;
-    }
-    if (argc >= 2 && std::string(argv[1]) == "--test-transition-fade") {
-      const auto result = testTransitionFade();
-      std::cout << result.dump() << std::endl;
-      return result.at("passed").get<bool>() ? 0 : 1;
-    }
-    if (argc >= 2 && std::string(argv[1]) == "--test-track-cache") {
-      const auto result = testTrackCache();
-      std::cout << result.dump() << std::endl;
-      return result.at("passed").get<bool>() ? 0 : 1;
-    }
-    if (argc >= 2 && std::string(argv[1]) == "--test-dual-deck-crossfade") {
-      const auto result = testDualDeckCrossfade();
-      std::cout << result.dump() << std::endl;
-      return result.at("passed").get<bool>() ? 0 : 1;
+    if (argc >= 2) {
+      for (const auto& [name, test] : tests) {
+        if (name != argv[1]) continue;
+        const auto result = test();
+        std::cout << result.dump() << std::endl;
+        return result.at("passed").get<bool>() ? 0 : 1;
+      }
     }
     runEngine();
     return 0;

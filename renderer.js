@@ -93,7 +93,16 @@ const elements = {
   keyboardCancelLearn: document.querySelector('#keyboard-cancel-learn'),
   keyboardStatus: document.querySelector('#keyboard-status'),
   keyboardMappingsList: document.querySelector('#keyboard-mappings-list'),
-  audioRouteStatus: document.querySelector('#audio-route-status')
+  audioRouteStatus: document.querySelector('#audio-route-status'),
+  tempoSyncToggle: document.querySelector('#tempo-sync-toggle'),
+  cueBanner: document.querySelector('#cue-banner'),
+  cueSongName: document.querySelector('#cue-song-name'),
+  cueSongState: document.querySelector('#cue-song-state'),
+  cueStartButton: document.querySelector('#cue-start-button'),
+  cueCancelButton: document.querySelector('#cue-cancel-button'),
+  missingBanner: document.querySelector('#missing-files-banner'),
+  missingText: document.querySelector('#missing-files-text'),
+  locateMissingButton: document.querySelector('#locate-missing-button')
 };
 
 const state = {
@@ -106,7 +115,7 @@ const state = {
   duration: 0,
   timer: null,
   saveTimer: null,
-  settings: { selectedAudioApi: 'asio', selectedAudioDevice: '', selectedSampleRate: 0, bufferFrames: 512, midiMappings: [], keyMappings: [] },
+  settings: { selectedAudioApi: 'asio', selectedAudioDevice: '', selectedAudioDeviceName: '', selectedSampleRate: 0, bufferFrames: 512, midiMappings: [], keyMappings: [] },
   audioDevices: [],
   audioPrepared: false,
   pitchRefreshTimer: null,
@@ -131,7 +140,26 @@ const state = {
   waveformFailedKey: '',
   waveformWorker: null,
   pendingSongSwitch: null,
-  lastCacheWarning: ''
+  lastCacheWarning: '',
+  // Song chosen while another plays; it waits, already loading, until Space starts it.
+  cuedSongId: null,
+  cuePrepared: false,
+  cueError: '',
+  // Selected song already loaded by the engine but not started yet.
+  preparedSongId: null,
+  // Song whose Play was sent and is still loading.
+  startingSongId: null,
+  // A key/tempo change of the playing song is loading in the engine.
+  refreshPending: false,
+  prepareTimer: null,
+  playingSetlistId: null,
+  engineSampleRate: 48000,
+  songTempo: { ratio: 1, detectedBpm: 0 },
+  missingTracks: [],
+  lastMissingCheck: 0,
+  savePending: false,
+  suppressKeyup: '',
+  lastPointerAt: 0
 };
 
 if (!window.location.hash) window.location.hash = 'setlists-view';
@@ -274,11 +302,43 @@ function drawWaveform(force = false) {
 }
 
 function setStatus(message) {
-  elements.status.textContent = message;
+  // Errors from the main process arrive wrapped as "Error invoking remote method '…': Error: …".
+  elements.status.textContent = String(message).replace(/Error invoking remote method '[^']+': (?:Error: )?/g, '');
 }
 
 function selectedSong() {
   return state.library.songs.find((song) => song.id === state.selectedSongId) ?? null;
+}
+
+function songById(songId) {
+  return songId ? state.library.songs.find((song) => song.id === songId) ?? null : null;
+}
+
+// The setlist a playing song was started from; mixes keep using it even after another
+// setlist is opened.
+function mixSetlistFor(song) {
+  if (!song) return null;
+  const playing = state.library.setlists.find((setlist) => setlist.id === state.playingSetlistId);
+  if (playing?.songIds.includes(song.id)) return playing;
+  const active = activeSetlist();
+  return active?.songIds.includes(song.id) ? active : null;
+}
+
+function missingCountForSong(songId) {
+  return state.missingTracks.filter((track) => track.songId === songId).length;
+}
+
+function songCommand(song, setlist, extra = {}) {
+  return {
+    songId: song.id,
+    setlistId: setlist.id,
+    startOffsetSeconds: 0,
+    masterVolume: Number(elements.masterVolume.value) / 100,
+    setlistVolume: setlist.masterVolume,
+    metronome: song.metronome,
+    tracks: audioTrackMix(song),
+    ...extra
+  };
 }
 
 function activeSetlist() {
@@ -394,6 +454,13 @@ function renderSetlistDetail() {
       ? 'Solo click'
       : [song.artist, song.bpm ? `${song.bpm} BPM` : '', song.key ? keyLabel(song.key) : ''].filter(Boolean).join(' · ');
     copy.append(title, metadata);
+    const missing = missingCountForSong(song.id);
+    if (missing > 0) {
+      const chip = document.createElement('span');
+      chip.className = 'queue-chip queue-chip-missing';
+      chip.textContent = `FALTAN ${missing} ARCHIVO${missing === 1 ? '' : 'S'}`;
+      copy.append(chip);
+    }
     const play = document.createElement('span');
     play.className = 'setlist-song-open';
     play.setAttribute('aria-hidden', 'true');
@@ -535,12 +602,15 @@ function renderSetlists() {
       const item = document.createElement('li');
       item.className = 'queue-song-item';
       item.setAttribute('aria-current', String(song.id === state.selectedSongId));
+      item.dataset.cued = String(song.id === state.cuedSongId);
       const button = document.createElement('button');
       button.className = 'queue-song-select';
       button.type = 'button';
       button.dataset.playSetlistSongId = song.id;
       button.disabled = Boolean(state.pendingSongSwitch);
-      button.setAttribute('aria-label', `Reproducir ${song.name}`);
+      button.setAttribute('aria-label', state.isPlaying && song.id !== state.selectedSongId
+        ? `Dejar ${song.name} en espera`
+        : `Abrir ${song.name}`);
       const order = document.createElement('span');
       order.className = 'queue-song-order';
       order.textContent = String(index + 1);
@@ -553,6 +623,18 @@ function renderSetlists() {
         ? 'Solo click'
         : [song.bpm ? `${song.bpm} BPM` : '', song.key ? keyLabel(song.key) : ''].filter(Boolean).join(' · ');
       copy.append(title, metadata);
+      if (song.id === state.cuedSongId) {
+        const chip = document.createElement('span');
+        chip.className = 'queue-chip queue-chip-cue';
+        chip.textContent = state.cuePrepared ? 'EN ESPERA · LISTA' : 'EN ESPERA';
+        copy.append(chip);
+      }
+      if (missingCountForSong(song.id) > 0) {
+        const chip = document.createElement('span');
+        chip.className = 'queue-chip queue-chip-missing';
+        chip.textContent = 'FALTAN ARCHIVOS';
+        copy.append(chip);
+      }
       button.append(order, copy);
       item.append(button);
       elements.setlistList.append(item);
@@ -605,6 +687,7 @@ function renderSetlists() {
 function deleteSetlist(setlistId) {
   const setlist = state.library.setlists.find((item) => item.id === setlistId);
   if (!setlist || !window.confirm(`¿Eliminar el setlist «${setlist.name}»? Las canciones seguirán en la biblioteca.`)) return;
+  if (state.activeSetlistId === setlistId) cancelCue();
   if (state.activeSetlistId === setlistId && (state.isPlaying || state.audioPrepared)) stopPlayback();
   state.library.setlists = state.library.setlists.filter((item) => item.id !== setlistId);
   if (state.activeSetlistId === setlistId) {
@@ -658,6 +741,10 @@ function finishSongRegion() {
   state.loopRegionId = region.id;
   state.pendingRegionStart = null;
   elements.regionStartStatus.textContent = '';
+  // The region was just marked at the current position, so the music is already past its end:
+  // go back to its start and let the engine repeat it.
+  if (state.audioPrepared) seekFromWaveform(region.start);
+  sendLoopState();
   renderCues();
   drawWaveform(true);
   scheduleSave();
@@ -725,6 +812,8 @@ function renderSongHeader() {
     elements.songKeySource.textContent = 'desde —';
     elements.clickBpm.disabled = true;
     elements.clickBeats.disabled = true;
+    elements.tempoSyncToggle.disabled = true;
+    elements.tempoSyncToggle.checked = false;
     elements.clickBpm.value = '120';
     elements.clickBeats.value = '4';
     elements.clickStatus.textContent = 'Selecciona una canción';
@@ -744,6 +833,8 @@ function renderSongHeader() {
   }
   elements.clickBpm.disabled = false;
   elements.clickBeats.disabled = false;
+  elements.tempoSyncToggle.disabled = song.clickOnly;
+  elements.tempoSyncToggle.checked = song.tempoSync === true;
   elements.progress.disabled = song.clickOnly;
   elements.songPitch.value = song.pitchTargetKey || '';
   elements.songPitchValue.value = `${song.pitchSemitones > 0 ? '+' : ''}${song.pitchSemitones} st`;
@@ -792,10 +883,10 @@ function renderTracks() {
             ${renderOutputOptions(track.outputChannel ?? -1)}
           </select>
         </label>
-        <label class="track-pitch-bypass" title="Desactiva para excluir esta pista del pitch y la sincronización de tempo.">
-          <input type="checkbox" data-track-control="pitchEnabled" data-track-id="${escapeText(track.id)}" aria-label="Aplicar DSP de canción a ${escapeText(track.name)}"${track.pitchEnabled === false ? '' : ' checked'}>
+        <label class="track-pitch-bypass" title="Desactiva para que esta pista no cambie de tono (click o guía hablada). Si «Ajustar pistas al BPM» está activo, igual sigue el tempo de las demás pistas.">
+          <input type="checkbox" data-track-control="pitchEnabled" data-track-id="${escapeText(track.id)}" aria-label="Aplicar cambio de tono a ${escapeText(track.name)}"${track.pitchEnabled === false ? '' : ' checked'}>
           <span>DSP canción</span>
-          <small>Desactiva para proteger la guía</small>
+          <small>${track.pitchEnabled === false ? 'Protegida del cambio de tono' : 'Desactiva para proteger la guía'}</small>
         </label>
       </div>
       <label class="track-control track-volume">
@@ -813,8 +904,8 @@ function renderTracks() {
     const detail = row.querySelector('.track-detail');
     if (analysis) {
       detail.textContent = analysis.bpm > 0
-        ? `${Math.round(analysis.bpm)} BPM detectados · ${analysis.synced ? 'sincronizada' : 'fuera del rango de ajuste'}`
-        : 'No se detectó un pulso fiable';
+        ? `${Math.round(analysis.bpm)} BPM detectados${analysis.synced ? ' · ajustada al BPM' : ''}`
+        : 'Sin pulso marcado';
     }
     elements.trackList.append(row);
   });
@@ -880,8 +971,14 @@ function updateCurrentViewLabel() {
 
 window.addEventListener('hashchange', updateCurrentViewLabel);
 window.addEventListener('beforeunload', () => {
+  // Stop the timer first: drawing a closed bitmap throws while the page unloads.
+  window.clearInterval(state.timer);
+  state.timer = null;
   state.waveformWorker?.terminate();
-  state.waveformBitmap?.close();
+  const bitmap = state.waveformBitmap;
+  state.waveformBitmap = null;
+  state.waveformBitmapKey = '';
+  bitmap?.close();
 });
 
 function renderOutputOptions(selectedChannel) {
@@ -903,7 +1000,8 @@ function renderMidiMappings() {
   const actionNames = {
     play: 'Reproducir / pausar', stop: 'Detener', next: 'Siguiente canción',
     previous: 'Canción anterior', restart: 'Reiniciar canción', addMarker: 'Agregar punto',
-    regionStart: 'Marcar inicio de región', regionEnd: 'Marcar fin de región'
+    regionStart: 'Marcar inicio de región', regionEnd: 'Marcar fin de región',
+    startCued: 'Iniciar canción en espera', cancelCue: 'Cancelar canción en espera'
   };
   for (const mapping of state.settings.midiMappings) {
     const item = document.createElement('li');
@@ -930,7 +1028,8 @@ function renderKeyboardMappings() {
   const actionNames = {
     play: 'Reproducir / pausar', stop: 'Detener', next: 'Siguiente canción',
     previous: 'Canción anterior', restart: 'Reiniciar canción', addMarker: 'Agregar punto',
-    regionStart: 'Marcar inicio de región', regionEnd: 'Marcar fin de región'
+    regionStart: 'Marcar inicio de región', regionEnd: 'Marcar fin de región',
+    startCued: 'Iniciar canción en espera', cancelCue: 'Cancelar canción en espera'
   };
   for (const mapping of state.settings.keyMappings) {
     const item = document.createElement('li');
@@ -982,10 +1081,17 @@ async function refreshAsioDrivers() {
       const label = `${device.name} · ${device.outputChannels} salidas${device.isDefault ? ' · predeterminado' : ''}`;
       elements.asioDriverSelect.add(new Option(label, String(device.id)));
     }
-    const selected = devices.some((device) => String(device.id) === state.settings.selectedAudioDevice);
-    if (!selected) {
-      const preferred = devices.find((device) => device.isDefault) ?? devices[0];
-      state.settings.selectedAudioDevice = preferred ? String(preferred.id) : '';
+    // Device numbers change between computers and when interfaces are plugged in, so the
+    // saved name wins over the saved number.
+    const savedName = state.settings.selectedAudioDeviceName;
+    let chosen = devices.find((device) => String(device.id) === state.settings.selectedAudioDevice);
+    if (savedName && chosen?.name !== savedName) {
+      chosen = devices.find((device) => device.name === savedName) ?? chosen;
+    }
+    if (!chosen) chosen = devices.find((device) => device.isDefault) ?? devices[0];
+    state.settings.selectedAudioDevice = chosen ? String(chosen.id) : '';
+    if (chosen && (!savedName || devices.some((device) => device.name === savedName))) {
+      state.settings.selectedAudioDeviceName = chosen.name;
     }
     elements.asioDriverSelect.value = state.settings.selectedAudioDevice;
     const device = devices.find((item) => String(item.id) === state.settings.selectedAudioDevice);
@@ -1036,9 +1142,28 @@ function refreshMidiInputOptions() {
   }
 }
 
+// Space, the "play" pedal and the "Reproducir" shortcut all start the song in waiting when
+// there is one; otherwise they play or pause the current song.
+function playOrStartCued() {
+  if (state.cuedSongId && state.isPlaying) {
+    startCuedSong();
+    return;
+  }
+  elements.playButton.click();
+}
+
 function executeMidiAction(action) {
   if (action === 'play') {
-    elements.playButton.click();
+    playOrStartCued();
+    return;
+  }
+  if (action === 'startCued') {
+    if (state.cuedSongId) startCuedSong();
+    else setStatus('No hay ninguna canción en espera.');
+    return;
+  }
+  if (action === 'cancelCue') {
+    cancelCue();
     return;
   }
   if (action === 'stop') {
@@ -1060,7 +1185,9 @@ function executeMidiAction(action) {
 
 function navigateSetlist(direction) {
   const songIds = activeSetlist()?.songIds ?? [];
-  const currentIndex = songIds.indexOf(state.selectedSongId);
+  // While a song waits, the arrows move the waiting song, not the one that is playing.
+  const baseId = state.cuedSongId ?? state.selectedSongId;
+  const currentIndex = songIds.indexOf(baseId);
   const nextId = songIds[currentIndex + direction];
   if (!nextId) {
     setStatus(direction > 0 ? 'No hay otra canción en la lista actual.' : 'Ya estás al inicio del setlist.');
@@ -1193,19 +1320,14 @@ function audioTrackMix(song) {
 }
 
 function sendNativeMix() {
-  if (!state.audioPrepared && !state.isPlaying) return;
   const song = selectedSong();
   if (!song) return;
-  const setlist = activeSetlist();
+  if (!state.audioPrepared && !state.isPlaying && state.preparedSongId !== song.id) return;
+  const setlist = mixSetlistFor(song);
   if (!setlist) return;
-  window.multitracks.audioCommand({
-    action: 'mix',
-    songId: song.id,
-    setlistId: setlist.id,
-    masterVolume: Number(elements.masterVolume.value) / 100,
-    setlistVolume: setlist.masterVolume,
-    tracks: audioTrackMix(song)
-  }).catch((error) => setStatus(`No se pudo actualizar la mezcla: ${error.message}`));
+  // The click settings travel with the mix so a change is heard before the library is saved.
+  window.multitracks.audioCommand({ action: 'mix', ...songCommand(song, setlist) })
+    .catch((error) => setStatus(`No se pudo actualizar la mezcla: ${error.message}`));
 }
 
 function updateClickStatus() {
@@ -1214,16 +1336,59 @@ function updateClickStatus() {
     elements.clickStatus.textContent = 'Selecciona una canción';
     return;
   }
-  const syncedTracks = state.trackTempoAnalysis.filter((track) => track.synced).length;
-  const analyzedTracks = state.trackTempoAnalysis.length;
-  elements.clickStatus.textContent = analyzedTracks
-    ? `${song.metronome.enabled ? 'Click activado' : 'Click silenciado'} · ${syncedTracks}/${analyzedTracks} pistas sincronizadas`
-    : `${song.metronome.enabled ? 'Click activado' : 'Click silenciado'} · ${song.bpm} BPM`;
+  const clickLabel = song.metronome.enabled ? 'Click activado' : 'Click silenciado';
+  const analyzed = state.trackTempoAnalysis.length > 0 && state.audioPrepared;
+  let tempoLabel = `${song.bpm} BPM`;
+  if (!song.clickOnly && song.tempoSync && analyzed) {
+    tempoLabel = state.songTempo.ratio !== 1
+      ? `pistas ajustadas desde ${state.songTempo.detectedBpm.toFixed(1)} BPM`
+      : 'las pistas ya están a este BPM';
+  }
+  elements.clickStatus.textContent = `${clickLabel} · ${tempoLabel}`;
 }
 
+function activeLoopRegion() {
+  return state.loopRegionId
+    ? selectedSong()?.regions?.find((region) => region.id === state.loopRegionId) ?? null
+    : null;
+}
+
+// Estimated between engine status reports; it wraps the same way the engine does when a
+// region repeats, so the counter and the waveform cursor stay in the loop.
 function currentPosition() {
   if (!state.isPlaying) return state.offset;
-  return state.offset + performance.now() / 1000 - state.startedAt;
+  let position = state.offset + performance.now() / 1000 - state.startedAt;
+  const loop = activeLoopRegion();
+  if (loop && state.offset < loop.end && position >= loop.end) {
+    position = loop.start + ((position - loop.start) % (loop.end - loop.start));
+  }
+  return position;
+}
+
+function sendLoopState() {
+  const song = selectedSong();
+  if (!song || !state.audioPrepared) return;
+  const region = activeLoopRegion();
+  const rate = state.engineSampleRate;
+  const command = region
+    ? { action: 'loop', songId: song.id, enabled: true, startFrames: Math.round(region.start * rate), endFrames: Math.round(region.end * rate) }
+    : { action: 'loop', songId: song.id, enabled: false };
+  window.multitracks.audioCommand(command)
+    .catch((error) => setStatus(`No se pudo cambiar la repetición: ${error.message}`));
+}
+
+function handleSongEnded() {
+  state.offset = 0;
+  state.isPlaying = false;
+  state.audioPrepared = false;
+  state.startingSongId = null;
+  window.clearInterval(state.timer);
+  state.timer = null;
+  setTransportButton(false);
+  elements.position.textContent = '00:00';
+  elements.progress.value = '0';
+  if (state.cuedSongId) promoteCue();
+  else setStatus('Reproducción finalizada.');
 }
 
 function updateTimeline() {
@@ -1237,20 +1402,8 @@ function updateTimeline() {
   elements.waveformCanvas.setAttribute('aria-valuenow', String(Math.min(position, maxPosition)));
   elements.waveformCanvas.setAttribute('aria-valuetext', formatTime(position));
   drawWaveform();
-  const loopRegion = selectedSong()?.regions?.find((region) => region.id === state.loopRegionId);
-  if (state.isPlaying && loopRegion && position >= loopRegion.end) {
-    seekFromWaveform(loopRegion.start);
-    return;
-  }
   if (state.isPlaying && !song?.clickOnly && state.duration > 0 && position >= state.duration) {
-    state.offset = 0;
-    state.isPlaying = false;
-    window.clearInterval(state.timer);
-    state.timer = null;
-    setTransportButton(false);
-    elements.position.textContent = '00:00';
-    elements.progress.value = '0';
-    setStatus('Reproducción finalizada.');
+    handleSongEnded();
   }
 }
 
@@ -1291,36 +1444,57 @@ async function startPlayback() {
     setStatus('Selecciona un dispositivo de audio en Configuración.');
     return false;
   }
+  if (missingCountForSong(song.id) > 0) {
+    await refreshMissingTracks(true);
+    if (missingCountForSong(song.id) > 0) {
+      setStatus(`Faltan archivos de «${song.name}». Usa «Ubicar archivos» en el aviso de arriba.`);
+      return false;
+    }
+  }
   if (state.audioPrepared) {
+    // The "resumed" event updates the transport.
     await window.multitracks.audioCommand({ action: 'resume' });
-    state.startedAt = performance.now() / 1000;
-    state.isPlaying = true;
-    setTransportButton(true);
-    startPlaybackStatusTimer();
-    setStatus('Reproduciendo.');
     return true;
   }
 
-  setStatus('Preparando pistas y cambio de tono…');
-  await window.multitracks.audioCommand({
-    action: 'play',
-    songId: song.id,
-    setlistId: setlist.id,
-    startOffsetSeconds: state.offset,
-    masterVolume: Number(elements.masterVolume.value) / 100,
-    setlistVolume: setlist.masterVolume,
-    tracks: audioTrackMix(song)
-  });
-  state.startedAt = performance.now() / 1000;
-  state.isPlaying = true;
+  await saveLibraryNow();
+  const current = selectedSong();
+  if (!current || current.id !== song.id) return false;
+  state.startingSongId = song.id;
+  state.playingSetlistId = setlist.id;
   setTransportButton(true);
-  startPlaybackStatusTimer();
+  setStatus(state.preparedSongId === song.id ? `Iniciando «${song.name}»…` : `Preparando «${song.name}»…`);
+  // The engine answers with "playing" when the audio actually starts (at once if it was preloaded).
+  await window.multitracks.audioCommand({ action: 'play', ...songCommand(current, setlist, { startOffsetSeconds: state.offset }) });
   return true;
 }
 
 function pausePlayback() {
-  state.offset = Math.min(currentPosition(), state.duration);
+  if (!state.isPlaying && state.startingSongId) {
+    // Play was pressed but the song is still loading: it finishes loading and waits.
+    state.startingSongId = null;
+    window.multitracks.audioCommand({ action: 'pause' })
+      .catch((error) => setStatus(`No se pudo pausar el audio: ${error.message}`));
+    setTransportButton(false);
+    setStatus('Inicio cancelado. La canción queda preparada para cuando pulses Reproducir.');
+    return;
+  }
+  const song = selectedSong();
+  state.offset = song?.clickOnly ? currentPosition() : Math.min(currentPosition(), state.duration);
   state.isPlaying = false;
+  state.startingSongId = null;
+  if (state.refreshPending) {
+    // A key or tempo change was still loading: the next Play uses the new version.
+    state.refreshPending = false;
+    state.audioPrepared = false;
+  }
+  if (state.pendingSongSwitch) {
+    // Paused while changing songs: the new song stays selected and loaded, not started.
+    state.pendingSongSwitch = null;
+    state.audioPrepared = false;
+    state.offset = 0;
+    renderSetlists();
+  }
   window.clearInterval(state.timer);
   state.timer = null;
   window.multitracks.audioCommand({ action: 'pause' })
@@ -1350,6 +1524,7 @@ async function restartPlayback() {
 function stopPlayback() {
   state.isPlaying = false;
   state.pendingSongSwitch = null;
+  state.startingSongId = null;
   state.offset = 0;
   window.clearInterval(state.timer);
   state.timer = null;
@@ -1359,13 +1534,15 @@ function stopPlayback() {
   setTransportButton(false);
   elements.position.textContent = '00:00';
   elements.progress.value = '0';
-  setStatus('Reproducción detenida.');
+  if (state.cuedSongId) promoteCue();
+  else setStatus('Reproducción detenida.');
 }
 
 function restorePendingSongSwitch(songId, message) {
   const pending = state.pendingSongSwitch;
   if (!pending || pending.songId !== songId) return false;
   state.pendingSongSwitch = null;
+  state.startingSongId = null;
   state.selectedSongId = pending.previous.songId;
   state.offset = pending.previous.offset;
   state.startedAt = pending.previous.startedAt;
@@ -1382,15 +1559,39 @@ function restorePendingSongSwitch(songId, message) {
   return true;
 }
 
-async function chooseSong(songId) {
-  if (!isSongInActiveSetlist(songId)) {
-    setStatus('Abre un setlist y selecciona una de sus canciones para reproducirla.');
-    return;
-  }
-  if (state.selectedSongId === songId) {
-    window.location.hash = 'player-view';
-    return;
-  }
+function resetSongView(songId) {
+  window.clearInterval(state.timer);
+  state.timer = null;
+  state.selectedSongId = songId;
+  state.offset = 0;
+  state.duration = 0;
+  state.waveformTracks = [];
+  state.trackTempoAnalysis = [];
+  state.waveformDuration = 0;
+  state.songTempo = { ratio: 1, detectedBpm: 0 };
+  state.pendingRegionStart = null;
+  state.loopRegionId = null;
+  elements.position.textContent = '00:00';
+  elements.progress.value = '0';
+}
+
+// Shows a song without starting it and loads it in the background so Play is instant.
+function selectSong(songId) {
+  state.isPlaying = false;
+  state.audioPrepared = false;
+  state.startingSongId = null;
+  state.preparedSongId = null;
+  resetSongView(songId);
+  renderAll();
+  setTransportButton(false);
+  const song = selectedSong();
+  if (song) setStatus(`«${song.name}» seleccionada.`);
+  schedulePrepare(songId);
+}
+
+// Starts a song now. If another one is playing it keeps sounding until the new one is ready,
+// then fades into it.
+async function switchToSong(songId) {
   const continuePlayback = state.isPlaying;
   const now = performance.now() / 1000;
   const previous = continuePlayback
@@ -1405,56 +1606,218 @@ async function chooseSong(songId) {
     }
     : null;
   state.pendingSongSwitch = continuePlayback ? { songId, previous } : null;
-  window.clearInterval(state.timer);
-  state.timer = null;
-  state.isPlaying = false;
   state.audioPrepared = false;
-  state.selectedSongId = songId;
-  state.offset = 0;
-  state.duration = 0;
-  state.waveformTracks = [];
-  state.trackTempoAnalysis = [];
-  state.waveformDuration = 0;
-  state.pendingRegionStart = null;
-  state.loopRegionId = null;
-  elements.position.textContent = '00:00';
-  elements.progress.value = '0';
+  state.preparedSongId = null;
+  resetSongView(songId);
+  state.isPlaying = continuePlayback;
   renderAll();
   window.location.hash = 'player-view';
   const song = selectedSong();
-  if (continuePlayback) {
-    state.isPlaying = true;
-    setTransportButton(true);
-    setStatus(`Cambiando a «${song?.name ?? 'la canción siguiente'}»…`);
-    try {
-      const started = await startPlayback();
-      if (!started) {
-        restorePendingSongSwitch(songId, elements.status.textContent);
-      }
-    } catch (error) {
-      if (!restorePendingSongSwitch(songId, `No se pudo cambiar de canción: ${error.message}`)) {
-        state.isPlaying = false;
-        state.audioPrepared = false;
-        setTransportButton(false);
-        setStatus(`No se pudo cambiar de canción: ${error.message}`);
-      }
+  setTransportButton(true);
+  setStatus(`Cambiando a «${song?.name ?? 'la canción siguiente'}»…`);
+  try {
+    const started = await startPlayback();
+    if (!started && !restorePendingSongSwitch(songId, elements.status.textContent)) {
+      state.isPlaying = false;
+      setTransportButton(false);
     }
-  } else if (song) {
-    setTransportButton(false);
-    setStatus(`${song.name} lista para reproducir.`);
+  } catch (error) {
+    if (!restorePendingSongSwitch(songId, `No se pudo cambiar de canción: ${error.message}`)) {
+      state.isPlaying = false;
+      state.audioPrepared = false;
+      state.startingSongId = null;
+      setTransportButton(false);
+      setStatus(`No se pudo cambiar de canción: ${error.message}`);
+      if (/Faltan archivos/.test(error.message)) refreshMissingTracks(true);
+    }
+  }
+}
+
+// Arrows, numbers and clicks on the list. While music plays the chosen song waits instead
+// of cutting the current one.
+function chooseSong(songId) {
+  if (!isSongInActiveSetlist(songId)) {
+    setStatus('Abre un setlist y selecciona una de sus canciones para reproducirla.');
+    return;
+  }
+  window.location.hash = 'player-view';
+  if (state.isPlaying || state.startingSongId) {
+    cueSong(songId);
+    return;
+  }
+  if (state.selectedSongId === songId) {
+    if (!state.audioPrepared && state.preparedSongId !== songId) schedulePrepare(songId);
+    return;
+  }
+  selectSong(songId);
+}
+
+function cueSong(songId) {
+  if (songId === state.selectedSongId) {
+    cancelCue();
+    return;
+  }
+  if (state.cuedSongId === songId) return;
+  const song = songById(songId);
+  state.cuedSongId = songId;
+  state.cuePrepared = false;
+  state.cueError = '';
+  renderCue();
+  renderSetlists();
+  schedulePrepare(songId);
+  setStatus(`«${song?.name ?? 'Canción'}» en espera. Espacio la inicia; Esc cancela.`);
+}
+
+function cancelCue() {
+  if (!state.cuedSongId) return;
+  const songId = state.cuedSongId;
+  state.cuedSongId = null;
+  state.cuePrepared = false;
+  state.cueError = '';
+  window.clearTimeout(state.prepareTimer);
+  window.multitracks.audioCommand({ action: 'release', songId }).catch(() => {});
+  renderCue();
+  renderSetlists();
+  setStatus('Se canceló la canción en espera.');
+}
+
+async function startCuedSong() {
+  const songId = state.cuedSongId;
+  if (!songId) return;
+  state.cuedSongId = null;
+  state.cuePrepared = false;
+  state.cueError = '';
+  window.clearTimeout(state.prepareTimer);
+  renderCue();
+  await switchToSong(songId);
+}
+
+// The current song ended or was stopped: the waiting song becomes the selected one, ready.
+function promoteCue() {
+  const songId = state.cuedSongId;
+  if (!songId) return;
+  const ready = state.cuePrepared;
+  state.cuedSongId = null;
+  state.cuePrepared = false;
+  state.cueError = '';
+  renderCue();
+  if (!isSongInActiveSetlist(songId)) {
+    renderAll();
+    return;
+  }
+  selectSong(songId);
+  if (ready) state.preparedSongId = songId;
+  window.location.hash = 'player-view';
+  setStatus(`«${songById(songId)?.name ?? 'Canción'}» lista. Pulsa Espacio para iniciarla.`);
+}
+
+function renderCue() {
+  const song = songById(state.cuedSongId);
+  elements.cueBanner.hidden = !song;
+  if (!song) return;
+  elements.cueSongName.textContent = song.name;
+  elements.cueSongState.textContent = state.cueError || (state.cuePrepared ? 'Lista para iniciar' : 'Preparando…');
+}
+
+function schedulePrepare(songId) {
+  window.clearTimeout(state.prepareTimer);
+  // Short delay so pressing an arrow several times only loads the song where it stops.
+  state.prepareTimer = window.setTimeout(() => prepareSongInEngine(songId), 250);
+}
+
+async function prepareSongInEngine(songId) {
+  const song = songById(songId);
+  const setlist = activeSetlist();
+  if (!song || !setlist?.songIds.includes(songId) || !state.settings.selectedAudioDevice) return;
+  if (!song.clickOnly && song.tracks.length === 0) return;
+  if (missingCountForSong(songId) > 0) {
+    if (songId === state.cuedSongId) {
+      state.cueError = 'Faltan archivos: usa «Ubicar archivos» arriba';
+      renderCue();
+    }
+    setStatus(`Faltan archivos de «${song.name}». Usa «Ubicar archivos» en el aviso de arriba.`);
+    return;
+  }
+  try {
+    await saveLibraryNow();
+    const current = songById(songId);
+    if (!current) return;
+    await window.multitracks.audioCommand({ action: 'prepare', ...songCommand(current, setlist) });
+  } catch (error) {
+    if (songId === state.cuedSongId) {
+      state.cueError = 'No se pudo preparar';
+      renderCue();
+    }
+    setStatus(`No se pudo preparar «${song.name}»: ${error.message}`);
+    if (/Faltan archivos/.test(error.message)) refreshMissingTracks(true);
+  }
+}
+
+async function saveLibraryNow() {
+  window.clearTimeout(state.saveTimer);
+  state.saveTimer = null;
+  if (!state.savePending) return;
+  state.savePending = false;
+  try {
+    state.library = await window.multitracks.saveLibrary(state.library);
+    renderSetlists();
+  } catch (error) {
+    setStatus(`No se pudo guardar la biblioteca: ${error.message}`);
   }
 }
 
 function scheduleSave() {
+  state.savePending = true;
   window.clearTimeout(state.saveTimer);
-  state.saveTimer = window.setTimeout(async () => {
-    try {
-      state.library = await window.multitracks.saveLibrary(state.library);
-      renderSetlists();
-    } catch (error) {
-      setStatus(`No se pudo guardar la biblioteca: ${error.message}`);
+  state.saveTimer = window.setTimeout(saveLibraryNow, 180);
+}
+
+async function refreshMissingTracks(force = false) {
+  const now = Date.now();
+  if (!force && now - state.lastMissingCheck < 5000) return;
+  state.lastMissingCheck = now;
+  try {
+    state.missingTracks = await window.multitracks.missingTracks();
+  } catch {
+    state.missingTracks = [];
+  }
+  renderMissingBanner();
+  renderSetlists();
+}
+
+function renderMissingBanner() {
+  const total = state.missingTracks.length;
+  elements.missingBanner.hidden = total === 0;
+  if (total === 0) return;
+  const songs = new Set(state.missingTracks.map((track) => track.songId));
+  const names = [...songs].map((id) => songById(id)?.name).filter(Boolean).slice(0, 3).join(', ');
+  elements.missingText.textContent = `${total} pista${total === 1 ? '' : 's'} de ${songs.size} canción${songs.size === 1 ? '' : 'es'} (${names}${songs.size > 3 ? '…' : ''}) no están donde se importaron. Si moviste la carpeta o cambiaste de computadora, ubícala para volver a enlazarlas.`;
+}
+
+async function locateMissingTracks() {
+  elements.locateMissingButton.disabled = true;
+  try {
+    const result = await window.multitracks.relocateMissing(null);
+    if (!result) return;
+    state.library = result.library;
+    renderAll();
+    await refreshMissingTracks(true);
+    // Songs that could not load before can be prepared now.
+    if (state.cuedSongId && missingCountForSong(state.cuedSongId) === 0) {
+      state.cueError = '';
+      renderCue();
+      schedulePrepare(state.cuedSongId);
+    } else if (!state.isPlaying && state.selectedSongId && missingCountForSong(state.selectedSongId) === 0) {
+      schedulePrepare(state.selectedSongId);
     }
-  }, 180);
+    setStatus(result.remaining === 0
+      ? `Se volvieron a enlazar ${result.fixed} pista(s). No falta ningún archivo.`
+      : `Se enlazaron ${result.fixed} pista(s). Siguen faltando ${result.remaining}${result.unresolved.length ? `: ${result.unresolved.join('; ')}` : ''}. Prueba con otra carpeta.`);
+  } catch (error) {
+    setStatus(`No se pudieron ubicar los archivos: ${error.message}`);
+  } finally {
+    elements.locateMissingButton.disabled = false;
+  }
 }
 
 function addSongToSetlist(songId) {
@@ -1512,6 +1875,7 @@ async function importSongFromForm(event) {
     elements.importSongForm.reset();
     elements.importSongDialog.open = false;
     renderAll();
+    refreshMissingTracks(true);
     setStatus(`«${song.name}» quedó en la biblioteca. Usa + para agregarla al setlist seleccionado.`);
   } catch (error) {
     setStatus(`No se pudo importar la canción: ${error.message}`);
@@ -1537,6 +1901,7 @@ elements.libraryResultsList.addEventListener('click', async (event) => {
     const song = state.library.songs.find((item) => item.id === deleteButton.dataset.deleteSongId);
     if (!song) return;
     if (!window.confirm(`¿Quitar «${song.name}» de la biblioteca?\n\nLos archivos de audio originales no se borrarán.`)) return;
+    if (song.id === state.cuedSongId) cancelCue();
 
     try {
       if (song.id === state.selectedSongId && (state.isPlaying || state.audioPrepared)) {
@@ -1610,12 +1975,13 @@ elements.setlistSongsList.addEventListener('click', (event) => {
     setlist.songIds = setlist.songIds.filter((songId) => songId !== removeButton.dataset.removeSetlistSongId);
     renderAll();
     scheduleSave();
+    if (removeButton.dataset.removeSetlistSongId === state.cuedSongId) cancelCue();
     if (removingCurrentSong) {
       state.selectedSongId = null;
       state.waveformTracks = [];
       state.trackTempoAnalysis = [];
       if (wasPlaying && setlist.songIds[0]) {
-        chooseSong(setlist.songIds[0]);
+        switchToSong(setlist.songIds[0]);
       } else {
         if (wasPlaying || state.audioPrepared) stopPlayback();
         renderAll();
@@ -1658,6 +2024,7 @@ elements.importSetlistButton.addEventListener('click', async () => {
     if (!imported) return;
     state.library = await window.multitracks.loadLibrary();
     renderAll();
+    refreshMissingTracks(true);
     openSetlist(imported.setlistId);
     window.location.hash = state.isPlaying && imported.songCount > 0 ? 'player-view' : 'setlist-detail-view';
     setStatus(`Setlist «${imported.name}» importado con ${imported.songCount} canción(es).`);
@@ -1776,17 +2143,23 @@ elements.trackList.addEventListener('click', (event) => {
 
 elements.playButton.addEventListener('click', async () => {
   try {
-    if (state.isPlaying) {
+    if (state.isPlaying || state.startingSongId) {
       pausePlayback();
     } else {
       await startPlayback();
     }
   } catch (error) {
     state.isPlaying = false;
+    state.startingSongId = null;
     setTransportButton(false);
     setStatus(`No se pudo reproducir el audio: ${error.message}`);
+    if (/Faltan archivos/.test(error.message)) refreshMissingTracks(true);
   }
 });
+
+elements.cueStartButton.addEventListener('click', () => startCuedSong());
+elements.cueCancelButton.addEventListener('click', cancelCue);
+elements.locateMissingButton.addEventListener('click', locateMissingTracks);
 
 elements.stopButton.addEventListener('click', stopPlayback);
 elements.restartButton.addEventListener('click', () => {
@@ -1799,28 +2172,17 @@ elements.progress.addEventListener('input', () => {
 
 elements.progress.addEventListener('change', () => {
   const nextPosition = Number(elements.progress.value);
-  const shouldResume = state.isPlaying;
+  // The engine fades out, jumps and fades back in, so playback never stops for a seek.
   state.offset = nextPosition;
-  state.isPlaying = false;
-  window.clearInterval(state.timer);
-  state.timer = null;
+  state.startedAt = performance.now() / 1000;
   if (state.audioPrepared) {
-    const sampleRate = state.settings.selectedSampleRate
-      || state.audioDevices.find((device) => String(device.id) === state.settings.selectedAudioDevice)?.sampleRate
-      || 48000;
     window.multitracks.audioCommand({
       action: 'seek',
-      positionFrames: Math.round(nextPosition * sampleRate)
-    }).then(() => (shouldResume
-      ? window.multitracks.audioCommand({ action: 'resume' })
-      : true)).then(() => {
-      state.isPlaying = shouldResume;
-      state.startedAt = performance.now() / 1000;
-      setTransportButton(shouldResume);
-      if (shouldResume) startPlaybackStatusTimer();
+      positionFrames: Math.round(nextPosition * state.engineSampleRate)
     }).catch((error) => setStatus(`No se pudo cambiar la posición: ${error.message}`));
   }
   elements.position.textContent = formatTime(nextPosition);
+  drawWaveform(true);
 });
 
 function seekFromWaveform(position) {
@@ -1881,11 +2243,20 @@ elements.songRegions.addEventListener('click', (event) => {
     if (region) seekFromWaveform(region.start);
   } else if (loopButton) {
     state.loopRegionId = state.loopRegionId === loopButton.dataset.loopRegionId ? null : loopButton.dataset.loopRegionId;
+    const region = activeLoopRegion();
+    if (region) {
+      const position = currentPosition();
+      if (position < region.start || position >= region.end) seekFromWaveform(region.start);
+    }
+    sendLoopState();
     renderCues();
     drawWaveform(true);
   } else if (removeButton) {
     song.regions = song.regions.filter((item) => item.id !== removeButton.dataset.removeRegionId);
-    if (state.loopRegionId === removeButton.dataset.removeRegionId) state.loopRegionId = null;
+    if (state.loopRegionId === removeButton.dataset.removeRegionId) {
+      state.loopRegionId = null;
+      sendLoopState();
+    }
     renderCues();
     drawWaveform(true);
     scheduleSave();
@@ -1908,25 +2279,50 @@ elements.setlistMasterVolume.addEventListener('input', () => {
   scheduleSave();
 });
 
+// Key, guide protection or tempo changed. While the song plays, the previous version keeps
+// sounding until the new one is ready, and the new one starts where the music is by then.
 function reprocessPitchSettings() {
-  if (!state.audioPrepared && !state.isPlaying) return;
-  state.offset = currentPosition();
+  const song = selectedSong();
+  if (!song) return;
   window.clearTimeout(state.pitchRefreshTimer);
   state.pitchRefreshTimer = window.setTimeout(async () => {
-    const offset = state.offset;
-    state.isPlaying = false;
-    state.audioPrepared = false;
-    window.clearInterval(state.timer);
-    state.timer = null;
-    state.offset = offset;
-    setTransportButton(false);
-    try {
-      await startPlayback();
-    } catch (error) {
-      setStatus(`No se pudo aplicar el pitch: ${error.message}`);
+    await saveLibraryNow();
+    const current = selectedSong();
+    if (!current || current.id !== song.id) return;
+    const setlist = mixSetlistFor(current);
+    if (!setlist) return;
+    if (state.isPlaying && state.audioPrepared && !state.pendingSongSwitch) {
+      setStatus('Aplicando el cambio… sigue sonando la versión anterior hasta que la nueva esté lista.');
+      state.refreshPending = true;
+      try {
+        await window.multitracks.audioCommand({
+          action: 'play',
+          ...songCommand(current, setlist, { followPosition: true, startOffsetSeconds: currentPosition() })
+        });
+      } catch (error) {
+        setStatus(`No se pudo aplicar el cambio: ${error.message}`);
+      }
+      return;
     }
+    if (state.isPlaying || state.startingSongId) return;
+    // Paused or stopped: load the new version now so the next Play is instant.
+    state.audioPrepared = false;
+    state.preparedSongId = null;
+    prepareSongInEngine(current.id);
   }, 350);
 }
+
+elements.tempoSyncToggle.addEventListener('change', () => {
+  const song = selectedSong();
+  if (!song || song.clickOnly) return;
+  song.tempoSync = elements.tempoSyncToggle.checked;
+  updateClickStatus();
+  scheduleSave();
+  reprocessPitchSettings();
+  setStatus(song.tempoSync
+    ? 'Las pistas se ajustarán al BPM de la canción, todas por igual.'
+    : 'Las pistas suenan a su tempo original.');
+});
 
 elements.songPitch.addEventListener('change', () => {
   const song = selectedSong();
@@ -1942,7 +2338,7 @@ elements.songPitch.addEventListener('change', () => {
 elements.clickBpm.addEventListener('change', () => {
   const song = selectedSong();
   if (!song) return;
-  const value = Math.min(300, Math.max(30, Number(elements.clickBpm.value) || 120));
+  const value = Math.min(300, Math.max(30, Math.round(Number(elements.clickBpm.value)) || 120));
   elements.clickBpm.value = String(value);
   song.bpm = value;
   song.metronome.bpm = value;
@@ -1952,6 +2348,7 @@ elements.clickBpm.addEventListener('change', () => {
   updateClickStatus();
   sendNativeMix();
   scheduleSave();
+  if (song.tempoSync) reprocessPitchSettings();
 });
 elements.clickBeats.addEventListener('change', () => {
   const song = selectedSong();
@@ -2011,6 +2408,7 @@ elements.audioApiSelect.addEventListener('change', async () => {
   if (wasPrepared || state.isPlaying) stopPlayback();
   state.settings.selectedAudioApi = elements.audioApiSelect.value;
   state.settings.selectedAudioDevice = '';
+  state.settings.selectedAudioDeviceName = '';
   state.settings.selectedSampleRate = 0;
   await persistSettings();
   await refreshAsioDrivers();
@@ -2019,8 +2417,9 @@ elements.audioApiSelect.addEventListener('change', async () => {
 elements.asioDriverSelect.addEventListener('change', async () => {
   if (state.audioPrepared || state.isPlaying) stopPlayback();
   state.settings.selectedAudioDevice = elements.asioDriverSelect.value;
-  persistSettings();
   const device = state.audioDevices.find((item) => String(item.id) === state.settings.selectedAudioDevice);
+  state.settings.selectedAudioDeviceName = device?.name ?? '';
+  persistSettings();
   elements.asioChannelStatus.textContent = device
     ? `${device.name}: ${device.outputChannels} salidas · ${state.settings.selectedSampleRate || device.sampleRate} Hz · búfer ${state.settings.bufferFrames} muestras.`
     : 'Selecciona un dispositivo con salidas disponibles.';
@@ -2151,50 +2550,132 @@ window.addEventListener('keydown', (event) => {
     persistSettings();
     return;
   }
-  if (event.defaultPrevented || event.repeat
-    || (event.target instanceof Element && event.target.matches('input, textarea, select, [contenteditable="true"]'))) return;
+  if (event.defaultPrevented || event.repeat || isTextEntry(event.target)
+    || document.querySelector('dialog[open]')) return;
+  // A fader focused with the keyboard keeps its arrow keys; everything else stays global.
+  if (event.target instanceof HTMLInputElement && event.target.type === 'range'
+    && /^(?:Arrow|Home|End|Page)/.test(event.code)) return;
   const mapping = state.settings.keyMappings.find((item) => item.code === event.code
     && item.ctrl === event.ctrlKey && item.alt === event.altKey && item.shift === event.shiftKey);
   if (mapping) {
     event.preventDefault();
+    state.suppressKeyup = event.code;
     executeMidiAction(mapping.action);
     return;
   }
   if (event.ctrlKey || event.altKey || event.metaKey) return;
+  let handled = true;
   if (event.code === 'Space') {
-    event.preventDefault();
-    elements.playButton.click();
+    playOrStartCued();
+  } else if (event.code === 'Escape' && state.cuedSongId) {
+    cancelCue();
   } else if (event.code === 'ArrowRight' || event.code === 'ArrowDown') {
-    event.preventDefault();
     navigateSetlist(1);
   } else if (event.code === 'ArrowLeft' || event.code === 'ArrowUp') {
-    event.preventDefault();
     navigateSetlist(-1);
   } else if (/^(?:Digit|Numpad)[1-9]$/.test(event.code)) {
-    event.preventDefault();
     chooseSongByNumber(Number(event.code.slice(-1)));
+  } else {
+    handled = false;
+  }
+  if (handled) {
+    event.preventDefault();
+    state.suppressKeyup = event.code;
   }
 });
 
+function isTextEntry(target) {
+  if (!(target instanceof Element)) return false;
+  if (target.matches('textarea, select, [contenteditable="true"]')) return true;
+  return target instanceof HTMLInputElement
+    && !['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file'].includes(target.type);
+}
+
+// A shortcut handled on keydown must not also press the focused button or checkbox on keyup.
+window.addEventListener('keyup', (event) => {
+  if (state.suppressKeyup && event.code === state.suppressKeyup) {
+    event.preventDefault();
+    state.suppressKeyup = '';
+  }
+}, true);
+
+// After using a fader, button, checkbox or the waveform with the mouse, give the focus back to
+// the page so Space and the arrows keep controlling playback. Keyboard users keep their focus.
+document.addEventListener('pointerdown', () => { state.lastPointerAt = performance.now(); }, true);
+document.addEventListener('pointerup', (event) => {
+  const control = event.target instanceof Element
+    && event.target.closest('button, input[type="range"], input[type="checkbox"], canvas, summary');
+  if (!control) return;
+  window.setTimeout(() => {
+    if (document.activeElement === control) control.blur();
+  }, 0);
+});
+document.addEventListener('change', (event) => {
+  if (event.target instanceof HTMLSelectElement && performance.now() - state.lastPointerAt < 4000) {
+    event.target.blur();
+  }
+});
+
+function applyEngineSampleRate(event) {
+  const rate = Number(event.sampleRate);
+  if (Number.isFinite(rate) && rate > 0) state.engineSampleRate = rate;
+  return state.engineSampleRate;
+}
+
+function describeRerouted(names) {
+  if (!Array.isArray(names) || names.length === 0) return '';
+  const list = names.slice(0, 4).join(', ');
+  return ` La interfaz no tiene la salida asignada a ${list}${names.length > 4 ? '…' : ''}: suena por el master.`;
+}
+
 window.multitracks.onAudioEvent((event) => {
+  const selectedId = selectedSong()?.id;
   if (event.event === 'cache-warning') {
-    if (!event.songId || event.songId === selectedSong()?.id) {
+    if (!event.songId || event.songId === selectedId) {
       state.lastCacheWarning = event.message;
       setStatus(event.message);
     }
     return;
   }
   if (event.event === 'preparing') {
-    if (event.songId && event.songId !== selectedSong()?.id) return;
-    setStatus(`Preparando «${event.track}» y ajustando el pitch…`);
+    const progress = `pista ${event.done} de ${event.total}${event.stage === 'pitch' ? ', ajustando tono y tempo' : ''}`;
+    if (event.songId && event.songId === state.cuedSongId) {
+      state.cuePrepared = false;
+      elements.cueSongState.textContent = `Preparando: ${progress}…`;
+      return;
+    }
+    if (event.songId && event.songId !== selectedId) return;
+    if (state.isPlaying && !state.pendingSongSwitch) {
+      setStatus(`Preparando el cambio (${progress})… sigue sonando la versión anterior.`);
+    } else {
+      setStatus(`Preparando «${selectedSong()?.name ?? 'la canción'}»: ${progress}…`);
+    }
     return;
   }
+  if (event.event === 'prepared') {
+    if (event.songId === state.cuedSongId) {
+      state.cuePrepared = true;
+      state.cueError = '';
+      renderCue();
+      renderSetlists();
+      return;
+    }
+    if (event.songId === selectedId && !state.isPlaying && !state.startingSongId) {
+      state.preparedSongId = event.songId;
+      if (!event.active) setStatus(`«${selectedSong()?.name ?? 'Canción'}» lista. Pulsa Espacio para reproducir.`);
+    }
+    return;
+  }
+  if (event.event === 'prepare-deferred') return;
   if (event.event === 'playing') {
-    if (event.songId && event.songId !== selectedSong()?.id) return;
-    state.pendingSongSwitch = null;
-    renderSetlists();
+    if (event.songId && event.songId !== selectedId) return;
     const song = selectedSong();
-    const sampleRate = Number(event.sampleRate) || 48000;
+    const sampleRate = applyEngineSampleRate(event);
+    state.pendingSongSwitch = null;
+    state.startingSongId = null;
+    state.preparedSongId = null;
+    state.refreshPending = false;
+    state.playingSetlistId = mixSetlistFor(song)?.id ?? state.playingSetlistId;
     state.waveformRevision += 1;
     state.waveformPendingKey = '';
     state.waveformFailedKey = '';
@@ -2218,30 +2699,54 @@ window.multitracks.onAudioEvent((event) => {
         && Number.isFinite(track.confidence)
         && typeof track.synced === 'boolean')
       : [];
+    state.songTempo = {
+      ratio: Number.isFinite(event.tempoRatio) ? event.tempoRatio : 1,
+      detectedBpm: Number.isFinite(event.detectedBpm) ? event.detectedBpm : 0
+    };
     const cachedTracks = Number(event.cachedTracks) || 0;
     elements.waveformStatus.textContent = song?.clickOnly
       ? 'Canción solo con click'
       : state.waveformTracks.length
-        ? `${cachedTracks ? `${cachedTracks} desde caché · ` : ''}${state.waveformTracks.length} pistas analizadas · ${state.trackTempoAnalysis.filter((track) => track.synced).length} sincronizadas`
+        ? `${cachedTracks ? `${cachedTracks} desde caché · ` : ''}${state.waveformTracks.length} pistas analizadas`
         : 'No se pudo analizar el espectro';
     state.offset = Number(event.positionFrames ?? 0) / sampleRate;
     state.startedAt = performance.now() / 1000;
     state.audioPrepared = true;
     state.isPlaying = true;
     renderTracks();
+    renderSetlists();
     setTransportButton(true);
     updateSongDuration();
-    setStatus(state.lastCacheWarning || (song?.clickOnly
+    updateClickStatus();
+    startPlaybackStatusTimer();
+    if (state.loopRegionId) sendLoopState();
+    // A song chosen while this one was loading gets loaded now.
+    if (state.cuedSongId && !state.cuePrepared) schedulePrepare(state.cuedSongId);
+    const rerouted = describeRerouted(event.rerouted);
+    setStatus(`${state.lastCacheWarning || (song?.clickOnly
       ? 'Reproduciendo click. Pulsa Detener para terminar.'
       : cachedTracks
         ? `${cachedTracks} pistas cargadas desde caché. Reproduciendo por ${state.settings.selectedAudioApi.toUpperCase()}.`
-        : `Reproduciendo por ${state.settings.selectedAudioApi.toUpperCase()}.`));
+        : `Reproduciendo por ${state.settings.selectedAudioApi.toUpperCase()}.`)}${rerouted}`);
     state.lastCacheWarning = '';
     drawWaveform(true);
     return;
   }
+  if (event.event === 'resumed') {
+    if (event.songId && event.songId !== selectedId) return;
+    const sampleRate = applyEngineSampleRate(event);
+    state.offset = Number(event.positionFrames ?? 0) / sampleRate;
+    state.startedAt = performance.now() / 1000;
+    state.isPlaying = true;
+    setTransportButton(true);
+    startPlaybackStatusTimer();
+    setStatus('Reproduciendo.');
+    return;
+  }
   if (event.event === 'status') {
-    const sampleRate = Number(event.sampleRate) || 48000;
+    if (event.songId && event.songId !== selectedId) return;
+    if (state.pendingSongSwitch || state.startingSongId) return;
+    const sampleRate = applyEngineSampleRate(event);
     if (!selectedSong()?.clickOnly) state.duration = Number(event.durationFrames) / sampleRate;
     state.offset = Number(event.positionFrames) / sampleRate;
     state.isPlaying = event.playing === true;
@@ -2253,12 +2758,15 @@ window.multitracks.onAudioEvent((event) => {
     return;
   }
   if (event.event === 'paused') {
-    state.offset = Number(event.positionFrames ?? 0) / (state.audioDevices.find((device) => String(device.id) === state.settings.selectedAudioDevice)?.sampleRate ?? 48000);
+    if (event.songId && event.songId !== selectedId) return;
+    const sampleRate = applyEngineSampleRate(event);
+    state.offset = Number(event.positionFrames ?? 0) / sampleRate;
     state.isPlaying = false;
     setTransportButton(false);
     return;
   }
   if (event.event === 'stopped') {
+    if (event.songId && event.songId !== selectedId) return;
     state.offset = 0;
     state.isPlaying = false;
     state.audioPrepared = false;
@@ -2266,30 +2774,50 @@ window.multitracks.onAudioEvent((event) => {
     return;
   }
   if (event.event === 'ended') {
-    state.offset = 0;
-    state.isPlaying = false;
-    state.audioPrepared = false;
-    window.clearInterval(state.timer);
-    state.timer = null;
-    setTransportButton(false);
-    elements.position.textContent = '00:00';
-    elements.progress.value = '0';
-    setStatus('Reproducción finalizada.');
+    if (event.songId && event.songId !== selectedId) return;
+    handleSongEnded();
     return;
   }
   if (event.event === 'engine-exit') {
     state.isPlaying = false;
     state.audioPrepared = false;
+    state.startingSongId = null;
+    state.preparedSongId = null;
+    state.pendingSongSwitch = null;
+    state.cuePrepared = false;
+    window.clearInterval(state.timer);
+    state.timer = null;
+    renderCue();
     setTransportButton(false);
     setStatus(event.message);
     return;
   }
   if (event.event === 'error') {
-    if (event.songId && event.songId !== selectedSong()?.id) return;
+    if (event.songId && event.songId === state.cuedSongId) {
+      state.cuePrepared = false;
+      state.cueError = 'No se pudo preparar';
+      renderCue();
+      setStatus(`No se pudo preparar «${songById(event.songId)?.name ?? 'la canción en espera'}»: ${event.message}`);
+      return;
+    }
+    if (event.songId && event.songId !== selectedId) return;
     if (restorePendingSongSwitch(event.songId, `No se pudo cambiar de canción: ${event.message}`)) return;
+    if (event.kind === 'load' && event.playing && state.isPlaying) {
+      // The current song keeps playing; only the change (key, tempo…) failed.
+      state.refreshPending = false;
+      setStatus(`No se pudo aplicar el cambio: ${event.message}`);
+      return;
+    }
+    const wasStarting = state.startingSongId && (!event.songId || event.songId === state.startingSongId);
+    if (event.kind === 'command' && !wasStarting) {
+      setStatus(`Error de audio: ${event.message}`);
+      return;
+    }
     state.isPlaying = false;
+    state.startingSongId = null;
     state.pendingSongSwitch = null;
     state.audioPrepared = false;
+    state.preparedSongId = null;
     window.clearInterval(state.timer);
     state.timer = null;
     setTransportButton(false);
@@ -2305,6 +2833,7 @@ window.multitracks.loadLibrary().then((library) => {
   renderAll();
   elements.masterVolumeValue.value = `${elements.masterVolume.value}%`;
   updateClickStatus();
+  refreshMissingTracks(true);
   return window.multitracks.loadSettings();
 }).then((loadedSettings) => {
   if (!loadedSettings) return;
@@ -2324,3 +2853,6 @@ window.multitracks.loadLibrary().then((library) => {
 }).catch((error) => {
   setStatus(`No se pudieron cargar la biblioteca y la configuración: ${error.message}`);
 });
+
+// A drive with the multitracks may have been connected while the app was in the background.
+window.addEventListener('focus', () => refreshMissingTracks());

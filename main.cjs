@@ -5,6 +5,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { createHash, randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
+const { isGuideTrackName, findMissingTracks, relocateTracks } = require('./library-paths.cjs');
 
 const PLAYABLE_AUDIO_EXTENSIONS = new Set(['.wav', '.mp3', '.flac', '.ogg']);
 const AUDIO_EXTENSIONS = new Set([...PLAYABLE_AUDIO_EXTENSIONS, '.opus', '.m4a', '.aac', '.aiff', '.aif']);
@@ -18,11 +19,15 @@ const DEFAULT_METRONOME = Object.freeze({ enabled: false, bpm: 120, beats: 4, vo
 const DEFAULT_SETTINGS = Object.freeze({
   selectedAudioApi: 'asio',
   selectedAudioDevice: '',
+  selectedAudioDeviceName: '',
   selectedSampleRate: 0,
   bufferFrames: 512,
   midiMappings: [],
   keyMappings: []
 });
+const LEARNABLE_ACTIONS = new Set([
+  'play', 'stop', 'next', 'previous', 'restart', 'addMarker', 'regionStart', 'regionEnd', 'startCued', 'cancelCue'
+]);
 const execFileAsync = promisify(execFile);
 let window;
 let libraryPath;
@@ -59,6 +64,7 @@ function validateLibrary(value) {
       || typeof song.pitchTargetKey !== 'string'
       || (song.pitchTargetKey !== '' && !MUSICAL_KEYS.has(song.pitchTargetKey))
       || typeof song.clickOnly !== 'boolean'
+      || typeof song.tempoSync !== 'boolean'
       || !Number.isInteger(song.pitchSemitones)
       || song.pitchSemitones < -12
       || song.pitchSemitones > 12
@@ -147,6 +153,8 @@ function migrateLibrary(value) {
         markers: Array.isArray(song.markers) ? song.markers : [],
         regions: Array.isArray(song.regions) ? song.regions : [],
         clickOnly: song.clickOnly === true,
+        // Stretching stems to the BPM is opt-in: multitracks already share one tempo.
+        tempoSync: song.tempoSync === true,
         pitchSemitones,
         metronome: {
           ...DEFAULT_METRONOME,
@@ -240,13 +248,15 @@ function validateSettings(value) {
   if (!value
     || !['asio', 'wasapi'].includes(value.selectedAudioApi)
     || typeof value.selectedAudioDevice !== 'string'
+    || typeof value.selectedAudioDeviceName !== 'string'
+    || value.selectedAudioDeviceName.length > 300
     || ![0, 44100, 48000, 88200, 96000].includes(value.selectedSampleRate)
     || ![64, 128, 256, 512, 1024, 2048].includes(value.bufferFrames)
     || !Array.isArray(value.midiMappings)
     || !Array.isArray(value.keyMappings)) {
     throw new Error('La configuración de audio/MIDI tiene un formato inválido.');
   }
-  const allowedActions = new Set(['play', 'stop', 'next', 'previous', 'restart', 'addMarker', 'regionStart', 'regionEnd']);
+  const allowedActions = LEARNABLE_ACTIONS;
   const actions = new Set();
   for (const mapping of value.midiMappings) {
     if (!mapping
@@ -316,6 +326,8 @@ async function loadSettings() {
     const migrated = {
       selectedAudioApi: parsed.selectedAudioApi ?? 'asio',
       selectedAudioDevice: parsed.selectedAudioDevice ?? '',
+      selectedAudioDeviceName: typeof parsed.selectedAudioDeviceName === 'string'
+        ? parsed.selectedAudioDeviceName.slice(0, 300) : '',
       selectedSampleRate: [0, 44100, 48000, 88200, 96000].includes(parsed.selectedSampleRate)
         ? parsed.selectedSampleRate : 0,
       bufferFrames: [64, 128, 256, 512, 1024, 2048].includes(parsed.bufferFrames)
@@ -429,10 +441,19 @@ function validateTrackMix(song, trackMix) {
   });
 }
 
-async function addTrackCacheKeys(tracks, sampleRate) {
-  return Promise.all(tracks.map(async (track) => {
-    const stat = await fs.stat(track.path);
-    if (!stat.isFile()) throw new Error(`El archivo de audio «${track.name}» ya no está disponible.`);
+async function addTrackCacheKeys(song, tracks, sampleRate) {
+  const missing = [];
+  const withKeys = await Promise.all(tracks.map(async (track) => {
+    let stat;
+    try {
+      stat = await fs.stat(track.path);
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR', 'EINVAL'].includes(error.code)) throw error;
+    }
+    if (!stat?.isFile()) {
+      missing.push(track.name);
+      return track;
+    }
     const cacheKey = createHash('sha256').update(JSON.stringify({
       path: path.resolve(track.path),
       size: stat.size,
@@ -441,16 +462,41 @@ async function addTrackCacheKeys(tracks, sampleRate) {
     })).digest('hex');
     return { ...track, cacheKey };
   }));
+  if (missing.length > 0) {
+    // The renderer recognizes this prefix and offers to locate the files.
+    throw new Error(`Faltan archivos de «${song.name}»: ${missing.slice(0, 6).join(', ')}${missing.length > 6 ? '…' : ''}.`);
+  }
+  return withKeys;
+}
+
+// The renderer sends the click settings with every mix so a change is heard right away,
+// before the library save reaches this process.
+function validateMetronome(value, fallback) {
+  if (value === undefined) return fallback;
+  if (!value || typeof value.enabled !== 'boolean'
+    || !Number.isInteger(value.bpm) || value.bpm < 30 || value.bpm > 300
+    || !Number.isInteger(value.beats) || value.beats < 1 || value.beats > 12
+    || typeof value.volume !== 'number' || !Number.isFinite(value.volume) || value.volume < 0 || value.volume > 1
+    || !Number.isInteger(value.outputChannel) || value.outputChannel < -64 || value.outputChannel > 63) {
+    throw new Error('La configuración del click no es válida.');
+  }
+  return {
+    enabled: value.enabled,
+    bpm: value.bpm,
+    beats: value.beats,
+    volume: value.volume,
+    outputChannel: value.outputChannel
+  };
 }
 
 async function sendAudioCommand(command) {
   if (!command || typeof command.action !== 'string') throw new Error('Comando de audio inválido.');
-  const allowedActions = new Set(['play', 'pause', 'resume', 'stop', 'seek', 'mix', 'status']);
+  const allowedActions = new Set(['play', 'prepare', 'release', 'pause', 'resume', 'stop', 'seek', 'mix', 'loop', 'status']);
   if (!allowedActions.has(command.action)) throw new Error('Comando de audio no permitido.');
   await ensureAudioEngine();
 
   let payload = { action: command.action };
-  if (command.action === 'play' || command.action === 'mix') {
+  if (command.action === 'play' || command.action === 'prepare' || command.action === 'mix') {
     const song = library.songs.find((item) => item.id === command.songId);
     if (!song) throw new Error('La canción solicitada ya no está en la biblioteca.');
     const setlist = library.setlists.find((item) => item.id === command.setlistId && item.songIds.includes(song.id));
@@ -464,21 +510,21 @@ async function sendAudioCommand(command) {
     if (typeof setlistVolume !== 'number' || !Number.isFinite(setlistVolume) || setlistVolume < 0 || setlistVolume > 1) {
       throw new Error('El volumen maestro del setlist no es válido.');
     }
-    const metronome = song.metronome;
+    const metronome = validateMetronome(command.metronome, song.metronome);
     if (command.action === 'mix') {
-      payload = { action: 'mix', masterVolume, setlistVolume, metronome, tracks };
+      payload = { action: 'mix', songId: song.id, masterVolume, setlistVolume, metronome, tracks };
     } else {
       const deviceId = Number(settings.selectedAudioDevice);
-      if (!Number.isInteger(deviceId) || deviceId < 0) throw new Error('Selecciona un dispositivo de salida en Configuración.');
-      if (typeof command.startOffsetSeconds !== 'number'
-        || !Number.isFinite(command.startOffsetSeconds)
-        || command.startOffsetSeconds < 0) {
+      if (!settings.selectedAudioDevice || !Number.isInteger(deviceId) || deviceId < 0) {
+        throw new Error('Selecciona un dispositivo de salida en Configuración.');
+      }
+      const startOffsetSeconds = command.startOffsetSeconds ?? 0;
+      if (typeof startOffsetSeconds !== 'number' || !Number.isFinite(startOffsetSeconds) || startOffsetSeconds < 0) {
         throw new Error('La posición inicial de la canción no es válida.');
       }
-      const pitchSemitones = song.pitchSemitones;
-      const tracksWithCache = await addTrackCacheKeys(tracks, settings.selectedSampleRate);
+      const tracksWithCache = await addTrackCacheKeys(song, tracks, settings.selectedSampleRate);
       payload = {
-        action: 'play',
+        action: command.action,
         songId: song.id,
         api: settings.selectedAudioApi,
         deviceId,
@@ -486,14 +532,32 @@ async function sendAudioCommand(command) {
         bufferFrames: settings.bufferFrames,
         cacheDirectory: path.join(app.getPath('userData'), 'audio-cache'),
         clickOnly: song.clickOnly,
-        startOffsetSeconds: command.startOffsetSeconds,
-        pitchSemitones,
+        startOffsetSeconds,
+        followPosition: command.followPosition === true,
+        pitchSemitones: song.pitchSemitones,
+        tempoSync: song.tempoSync === true,
         targetBpm: song.bpm,
         masterVolume,
         setlistVolume,
         metronome,
         tracks: tracksWithCache
       };
+    }
+  } else if (command.action === 'release') {
+    if (typeof command.songId !== 'string') throw new Error('La canción indicada no es válida.');
+    payload.songId = command.songId;
+  } else if (command.action === 'loop') {
+    if (typeof command.songId !== 'string' || typeof command.enabled !== 'boolean') {
+      throw new Error('La región a repetir no es válida.');
+    }
+    payload = { action: 'loop', songId: command.songId, enabled: command.enabled };
+    if (command.enabled) {
+      if (!Number.isSafeInteger(command.startFrames) || !Number.isSafeInteger(command.endFrames)
+        || command.startFrames < 0 || command.endFrames <= command.startFrames) {
+        throw new Error('La región a repetir no es válida.');
+      }
+      payload.startFrames = command.startFrames;
+      payload.endFrames = command.endFrames;
     }
   } else if (command.action === 'seek') {
     if (!Number.isSafeInteger(command.positionFrames) || command.positionFrames < 0) {
@@ -533,8 +597,42 @@ function createWindow() {
 ipcMain.handle('library:load', () => library);
 ipcMain.handle('settings:load', () => settings);
 ipcMain.handle('settings:save', async (_event, nextSettings) => {
-  await saveSettings(nextSettings);
+  await saveSettings({ selectedAudioDeviceName: '', ...nextSettings });
   return settings;
+});
+ipcMain.handle('library:missing-tracks', () => findMissingTracks(library));
+ipcMain.handle('library:relocate-missing', async (_event, songId) => {
+  if (songId !== null && songId !== undefined && typeof songId !== 'string') {
+    throw new Error('La canción indicada no es válida.');
+  }
+  const scope = songId ? new Set([songId]) : null;
+  const missing = await findMissingTracks(library, scope);
+  if (missing.length === 0) return { fixed: 0, remaining: 0, unresolved: [], library };
+  const result = await dialog.showOpenDialog(window, {
+    title: 'Selecciona la carpeta donde están ahora las pistas',
+    properties: ['openDirectory']
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const { updates, unresolved } = await relocateTracks(missing, path.resolve(result.filePaths[0]));
+  if (updates.size > 0) {
+    await saveLibrary({
+      ...library,
+      songs: library.songs.map((song) => ({
+        ...song,
+        tracks: song.tracks.map((track) => {
+          const nextPath = updates.get(`${song.id}:${track.id}`);
+          return nextPath && isAudioPath(nextPath) ? { ...track, path: nextPath } : track;
+        })
+      }))
+    });
+  }
+  const remaining = await findMissingTracks(library);
+  return {
+    fixed: updates.size,
+    remaining: remaining.length,
+    unresolved: unresolved.slice(0, 12).map((track) => `${track.songName}: ${track.trackName}`),
+    library
+  };
 });
 ipcMain.handle('audio:list-devices', (_event, api) => listAudioDevices(api));
 ipcMain.handle('audio:command', (_event, command) => sendAudioCommand(command));
@@ -571,6 +669,7 @@ ipcMain.handle('library:import', async (_event, metadata) => {
     bpm: metadata.bpm,
     key: metadata.key,
     clickOnly: false,
+    tempoSync: false,
     pitchSemitones: 0,
     pitchTargetKey: metadata.key,
     markers: [],
@@ -585,7 +684,8 @@ ipcMain.handle('library:import', async (_event, metadata) => {
       muted: false,
       solo: false,
       outputChannel: -1,
-      pitchEnabled: true
+      // Click and spoken-guide stems stay out of the key change from the start.
+      pitchEnabled: !isGuideTrackName(file.name)
     }))
   };
   await saveLibrary({ ...library, songs: [...library.songs, song] });
@@ -603,6 +703,7 @@ ipcMain.handle('library:create-click-song', async (_event, name) => {
     bpm: DEFAULT_METRONOME.bpm,
     key: '',
     clickOnly: true,
+    tempoSync: false,
     pitchSemitones: 0,
     pitchTargetKey: '',
     markers: [],
