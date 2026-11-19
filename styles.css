@@ -1187,3 +1187,26 @@ body.settings-active #player-view { display: none; }
 .rhythm-sync-toggle { display: inline-flex; align-self: center; align-items: center; gap: 7px; margin-left: auto; color: #aab4ac; font-size: 10px; cursor: pointer; }
 .rhythm-sync-toggle input { accent-color: var(--accent); }
 .rhythm-sync-toggle:has(input:disabled) { cursor: default; opacity: .5; }
+
+/* Ambient pad generator (right column of the player). */
+.pad-card { position: relative; margin-top: 12px; }
+.pad-card .tool-card-heading { margin-bottom: 10px; }
+.pad-tool-icon { color: #9fc7e6; background: #1d2a33; }
+.pad-card[data-active="true"] { border-color: #3a5263; }
+.pad-card[data-active="true"] .pad-tool-icon { color: #0f1a22; background: #9fc7e6; }
+.pad-card[data-active="true"] #pad-state { color: #9fc7e6; }
+.pad-power { min-height: 28px; padding: 0 11px; margin-left: auto; border: 1px solid #3a4651; border-radius: 6px; color: #c4d3de; background: #1b2228; font-size: 10px; font-weight: 600; cursor: pointer; }
+.pad-power:hover { border-color: #5f7d93; }
+.pad-power[aria-pressed="true"] { border-color: #9fc7e6; color: #0f1a22; background: #9fc7e6; }
+.pad-help { position: absolute; top: 15px; right: 92px; margin: 0; }
+.pad-keys { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; margin-bottom: 8px; }
+.pad-keys button, .pad-texture button { min-height: 27px; padding: 0; border: 1px solid #303833; border-radius: 5px; color: #c9d1ca; background: #141816; font: 600 10px var(--mono); cursor: pointer; }
+.pad-keys button:hover, .pad-texture button:hover { border-color: #566147; }
+.pad-keys button[aria-pressed="true"], .pad-texture button[aria-pressed="true"] { border-color: #9fc7e6; color: #0f1a22; background: #9fc7e6; }
+.pad-texture { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-bottom: 6px; }
+.pad-texture button { font-family: inherit; font-size: 10px; }
+.pad-slider-label { display: flex; justify-content: space-between; margin-top: 8px; color: #99a39b; font-size: 10px; }
+.pad-slider-label output { color: #aeb8af; font: 9px var(--mono); }
+.pad-route { margin-top: 6px; }
+.pad-follow { display: flex; align-items: center; gap: 7px; margin-top: 6px; color: #99a39b; font-size: 10px; cursor: pointer; }
+.pad-follow input { accent-color: #9fc7e6; }

@@ -17,6 +17,10 @@ const MUSICAL_KEYS = new Set([
 const LIBRARY_FILE = 'library.json';
 const SETTINGS_FILE = 'settings.json';
 const DEFAULT_METRONOME = Object.freeze({ enabled: false, bpm: 120, beats: 4, volume: 0.6, outputChannel: -1 });
+// Ambient pad: key 0 = C ... 11 = B. It always starts switched off when the app opens.
+const DEFAULT_PAD = Object.freeze({
+  key: 0, texture: 'warm', volume: 0.6, brightness: 0.5, fadeSeconds: 2, outputChannel: -1, followSong: false
+});
 const DEFAULT_SETTINGS = Object.freeze({
   selectedAudioApi: 'asio',
   selectedAudioDevice: '',
@@ -24,10 +28,12 @@ const DEFAULT_SETTINGS = Object.freeze({
   selectedSampleRate: 0,
   bufferFrames: 512,
   midiMappings: [],
-  keyMappings: []
+  keyMappings: [],
+  pad: DEFAULT_PAD
 });
 const LEARNABLE_ACTIONS = new Set([
-  'play', 'stop', 'next', 'previous', 'restart', 'addMarker', 'regionStart', 'regionEnd', 'startCued', 'cancelCue'
+  'play', 'stop', 'next', 'previous', 'restart', 'addMarker', 'regionStart', 'regionEnd', 'startCued', 'cancelCue',
+  'padToggle'
 ]);
 const execFileAsync = promisify(execFile);
 let window;
@@ -245,6 +251,36 @@ async function repairMissingTrackPaths(value) {
   return value;
 }
 
+function validatePad(value) {
+  if (!value
+    || !Number.isInteger(value.key) || value.key < 0 || value.key > 11
+    || !['warm', 'bright'].includes(value.texture)
+    || typeof value.volume !== 'number' || !Number.isFinite(value.volume) || value.volume < 0 || value.volume > 1
+    || typeof value.brightness !== 'number' || !Number.isFinite(value.brightness) || value.brightness < 0 || value.brightness > 1
+    || typeof value.fadeSeconds !== 'number' || !Number.isFinite(value.fadeSeconds) || value.fadeSeconds < 1 || value.fadeSeconds > 3
+    || !Number.isInteger(value.outputChannel) || value.outputChannel < -64 || value.outputChannel > 63
+    || typeof value.followSong !== 'boolean') {
+    throw new Error('La configuración del pad no es válida.');
+  }
+  return {
+    key: value.key,
+    texture: value.texture,
+    volume: value.volume,
+    brightness: value.brightness,
+    fadeSeconds: value.fadeSeconds,
+    outputChannel: value.outputChannel,
+    followSong: value.followSong
+  };
+}
+
+function migratePad(value) {
+  try {
+    return validatePad({ ...DEFAULT_PAD, ...(value && typeof value === 'object' ? value : {}) });
+  } catch {
+    return { ...DEFAULT_PAD };
+  }
+}
+
 function validateSettings(value) {
   if (!value
     || !['asio', 'wasapi'].includes(value.selectedAudioApi)
@@ -290,6 +326,7 @@ function validateSettings(value) {
     keyActions.add(mapping.action);
     keyCodes.add(`${mapping.code}:${mapping.ctrl}:${mapping.alt}:${mapping.shift}`);
   }
+  validatePad(value.pad);
 }
 
 async function saveLibrary(nextLibrary) {
@@ -334,7 +371,8 @@ async function loadSettings() {
       bufferFrames: [64, 128, 256, 512, 1024, 2048].includes(parsed.bufferFrames)
         ? parsed.bufferFrames : 512,
       midiMappings: parsed.midiMappings ?? [],
-      keyMappings: Array.isArray(parsed.keyMappings) ? parsed.keyMappings : []
+      keyMappings: Array.isArray(parsed.keyMappings) ? parsed.keyMappings : [],
+      pad: migratePad(parsed.pad)
     };
     validateSettings(migrated);
     settings = migrated;
@@ -508,7 +546,7 @@ function validateMetronome(value, fallback) {
 
 async function sendAudioCommand(command) {
   if (!command || typeof command.action !== 'string') throw new Error('Comando de audio inválido.');
-  const allowedActions = new Set(['play', 'prepare', 'release', 'pause', 'resume', 'stop', 'seek', 'mix', 'loop', 'status']);
+  const allowedActions = new Set(['play', 'prepare', 'release', 'pause', 'resume', 'stop', 'seek', 'mix', 'loop', 'status', 'pad']);
   if (!allowedActions.has(command.action)) throw new Error('Comando de audio no permitido.');
   await ensureAudioEngine();
 
@@ -559,6 +597,23 @@ async function sendAudioCommand(command) {
         metronome,
         tracks: tracksWithCache
       };
+    }
+  } else if (command.action === 'pad') {
+    if (typeof command.enabled !== 'boolean') throw new Error('La configuración del pad no es válida.');
+    const pad = validatePad(command.pad);
+    payload = { action: 'pad', enabled: command.enabled, ...pad };
+    delete payload.followSong;
+    if (command.enabled) {
+      const deviceId = Number(settings.selectedAudioDevice);
+      if (!settings.selectedAudioDevice || !Number.isInteger(deviceId) || deviceId < 0) {
+        throw new Error('Selecciona un dispositivo de salida en Configuración.');
+      }
+      Object.assign(payload, {
+        api: settings.selectedAudioApi,
+        deviceId,
+        sampleRate: settings.selectedSampleRate,
+        bufferFrames: settings.bufferFrames
+      });
     }
   } else if (command.action === 'release') {
     if (typeof command.songId !== 'string') throw new Error('La canción indicada no es válida.');
@@ -617,7 +672,7 @@ function createWindow() {
 ipcMain.handle('library:load', () => library);
 ipcMain.handle('settings:load', () => settings);
 ipcMain.handle('settings:save', async (_event, nextSettings) => {
-  await saveSettings({ selectedAudioDeviceName: '', ...nextSettings });
+  await saveSettings({ selectedAudioDeviceName: '', pad: DEFAULT_PAD, ...nextSettings });
   return settings;
 });
 ipcMain.handle('library:missing-tracks', () => findMissingTracks(library));

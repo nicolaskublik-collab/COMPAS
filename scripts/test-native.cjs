@@ -18,7 +18,9 @@ const tests = [
   'loop-crossfade',
   'declick',
   'track-cache',
-  'transposed-cache'
+  'transposed-cache',
+  'pad',
+  'pad-transport'
 ];
 
 for (const test of tests) {

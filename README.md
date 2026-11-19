@@ -21,7 +21,7 @@ Visual Studio Build Tools, CMake y Node.js solo hacen falta para modificar el c�
 4. Ejecuta `npm start`. Esto compila el motor de audio nativo antes de abrir la aplicación.
 
 `npm run check` comprueba la sintaxis de JavaScript y compila el motor nativo.
-`npm run test:native` comprueba pitch, sincronía de tempo opcional, protección de guías, ruteo y salidas faltantes, transiciones, bucles, fundidos de pausa y búsqueda, caché de análisis en 16 bits y caché de canciones transportadas.
+`npm run test:native` comprueba pitch y su alineación exacta con el click, sincronía de tempo opcional, protección de guías, ruteo y salidas faltantes, transiciones, bucles, fundidos de pausa y búsqueda, caché de análisis en 16 bits, caché de canciones transportadas y el generador de pads (fundidos, transición entre notas, ruteo e independencia del transporte).
 `npm run test:js` comprueba la detección de pistas guía, la relocalización de archivos movidos y el límite de tamaño de la caché.
 `npm run dist:win` compila el motor y genera un instalador Windows x64 en `dist`.
 
@@ -54,12 +54,13 @@ Visual Studio Build Tools, CMake y Node.js solo hacen falta para modificar el c�
 - Al cambiar de tono con la música sonando, sigue sonando el tono anterior hasta que el nuevo está listo y el cambio continúa desde donde va la canción.
 - «Repetir» en una región hace el bucle dentro del motor, exacto y con un fundido de 5 ms. Pausa, Detener y los saltos también usan fundidos cortos para no generar «pops».
 - Si faltan archivos (carpeta movida, otro disco u otra computadora), aparece un aviso con **Ubicar archivos**: elige la carpeta donde están ahora y la app vuelve a enlazar cada pista por su nombre y su carpeta, sin mover ni borrar nada.
-- Elige la tonalidad destino desde la tonalidad original de la canción; el pitch se procesa para conservar la duración y sincronía. La primera vez que usas un tono se procesa (unos segundos); esa versión queda guardada en la caché y las siguientes veces carga casi al instante.
+- Elige la tonalidad destino desde la tonalidad original de la canción; el pitch se procesa para conservar la duración y sincronía. La primera vez que usas un tono se procesa (unos segundos); esa versión queda guardada en la caché y las siguientes veces carga casi al instante. Las pistas transportadas quedan alineadas a la muestra con el click y las guías protegidas: el cambio de tono no cambia la duración ni el tempo.
 - Cada canción guarda su propia configuración de click: activación, BPM, compás y volumen.
 - El metrónomo de cada canción, incluida una canción solo con click, sigue hasta que pulses **Detener**.
 - En **Configuración** elige un dispositivo ASIO o WASAPI, una frecuencia admitida por ese dispositivo y el tamaño del búfer. Los búferes pequeños reducen latencia, pero pueden requerir una computadora más rápida.
 - Cada pista se puede asignar al master estéreo, a una salida mono o a un par estéreo.
 - Asigna MIDI Learn a Reproducir, Detener y Siguiente canción.
+- **Pad ambiental** (columna derecha del reproductor): un colchón continuo para tocar entre canciones o debajo de la secuencia. Tiene su propio encendido con fundido de entrada y salida, las 12 notas, textura cálida o brillante, volumen, brillo (filtro paso bajo), transición de 1 a 3 segundos entre notas y salida propia (master, mono o par estéreo, como las pistas). Sigue sonando aunque detengas o cambies la canción. Con «Seguir la tonalidad de la canción» cambia solo a la nota de la canción que eliges o inicias. «Encender o apagar el pad» se puede asignar en Key Learn y MIDI Learn.
 
 La biblioteca, las mezclas y la caché de audio/forma de onda/tempo se guardan localmente en los datos de usuario de la aplicación (`audio-cache`). La caché guarda en 16 bits el audio decodificado de cada pista y cada versión de tono o tempo que se reprodujo. Se invalida si cambia el archivo fuente o el sample rate, y la app la mantiene por debajo de 12 GB borrando lo que lleva más tiempo sin usarse (nunca lo de las canciones cargadas en ese momento). Los archivos de audio originales permanecen en su ubicación y nunca se modifican.
 
@@ -71,7 +72,7 @@ Para continuar el proyecto desde otra PC, clona el repositorio, instala Node.js 
 
 ## Alcance actual
 
-El motor nativo usa RtAudio para ASIO/WASAPI, miniaudio para decodificar audio y Signalsmith Stretch para cambiar el pitch sin cambiar la duración. Para conservar el ruteo y los faders independientes, el pitch/time-stretch todavía se procesa por pista; el bus DSP compartido no está implementado aún. Las fuentes y licencias están en `native/vendor`; el proyecto se distribuye bajo GPLv3. Un tono nuevo requiere tiempo de preparación la primera vez (las pistas se procesan en paralelo, en segundo plano, con menos hilos y menor prioridad mientras suena música para no afectar el audio) y el consumo de CPU depende de la cantidad de pistas. El audio se reproduce desde memoria en 16 bits: cada canción cargada ocupa unos 11 MB por minuto por pista, y con una canción sonando y otra lista, el doble.
+El motor nativo usa RtAudio para ASIO/WASAPI, miniaudio para decodificar audio y Signalsmith Stretch para cambiar el pitch sin cambiar la duración. Para conservar el ruteo y los faders independientes, el pitch/time-stretch todavía se procesa por pista; el bus DSP compartido no está implementado aún. El pad se sintetiza dentro del motor (`native/src/pad_synth.h`): osciladores con un leve desafinado, filtro paso bajo de 24 dB/octava y una reverb estéreo, sin archivos de audio. Las fuentes y licencias están en `native/vendor`; el proyecto se distribuye bajo GPLv3. Un tono nuevo requiere tiempo de preparación la primera vez (las pistas se procesan en paralelo, en segundo plano, con menos hilos y menor prioridad mientras suena música para no afectar el audio) y el consumo de CPU depende de la cantidad de pistas. El audio se reproduce desde memoria en 16 bits: cada canción cargada ocupa unos 11 MB por minuto por pista, y con una canción sonando y otra lista, el doble.
 
 MIDI Learn usa Web MIDI cuando Windows y el dispositivo lo permiten; debe probarse con el controlador real. Antes de usarla en un servicio, prueba las canciones, la sincronía y los niveles con tu equipo de audio.
 

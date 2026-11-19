@@ -11,6 +11,7 @@
 
 #include "RtAudio.h"
 #include "json.hpp"
+#include "pad_synth.h"
 #include "signalsmith-stretch/signalsmith-stretch.h"
 
 #include <algorithm>
@@ -142,6 +143,10 @@ struct AudioEngine {
   unsigned int sampleRate{kSampleRate};
   unsigned int bufferFrames{512};
   unsigned int requestedSampleRate{0};
+  // Ambient pad: independent of the song transport, mixed into every buffer while audible.
+  pad::Controls pad;
+  pad::Synth padSynth;
+  std::vector<float> padBuffer = std::vector<float>(4096 * kChannels, 0.0F);
 };
 
 std::mutex outputMutex;
@@ -1326,6 +1331,32 @@ void applyPendingSwap(AudioEngine& engine) {
   engine.loopEnd.store(0);
 }
 
+// Adds the pad to the output on its own route (master, mono or stereo pair), like a track.
+void mixPad(AudioEngine& engine, float* output, unsigned int frames, unsigned int channels) {
+  const unsigned int chunk = static_cast<unsigned int>(engine.padBuffer.size() / kChannels);
+  const int route = safeRoute(engine.pad.outputChannel.load(), channels);
+  for (unsigned int done = 0; done < frames;) {
+    const unsigned int count = std::min(chunk, frames - done);
+    if (!engine.padSynth.render(engine.padBuffer.data(), count, engine.sampleRate, engine.pad)) return;
+    for (unsigned int frame = 0; frame < count; ++frame) {
+      float* out = output + static_cast<size_t>(done + frame) * channels;
+      const float left = engine.padBuffer[frame * kChannels];
+      const float right = engine.padBuffer[frame * kChannels + 1];
+      if (route >= 0) {
+        out[route] += (left + right) * 0.5F;
+      } else if (route <= -2) {
+        const unsigned int first = static_cast<unsigned int>(-route - 2);
+        out[first] += left;
+        out[first + 1] += right;
+      } else if (channels >= 2) {
+        out[0] += left;
+        out[1] += right;
+      }
+    }
+    done += count;
+  }
+}
+
 int audioCallback(void* outputBuffer, void*, unsigned int frames,
                   double, RtAudioStreamStatus, void* userData) {
   auto* engine = static_cast<AudioEngine*>(userData);
@@ -1335,6 +1366,7 @@ int audioCallback(void* outputBuffer, void*, unsigned int frames,
   applyPendingSwap(*engine);
   if (!engine->playing.load()) {
     engine->rampGain.store(0.0F);
+    mixPad(*engine, output, frames, channels);
     return 0;
   }
 
@@ -1450,6 +1482,7 @@ int audioCallback(void* outputBuffer, void*, unsigned int frames,
       engine->finished.store(true);
     }
   }
+  mixPad(*engine, output, frames, channels);
   return 0;
 }
 
@@ -1536,6 +1569,126 @@ json testLoopCrossfade() {
   }
   const bool passed = engine.position.load() == 1100 && largestStep < 0.002F;
   return {{"passed", passed}, {"position", engine.position.load()}, {"largestStep", largestStep}};
+}
+
+// Energy of one frequency in the left channel of interleaved stereo (Goertzel).
+double toneEnergy(const std::vector<float>& stereo, size_t startFrame, size_t endFrame, double frequency) {
+  const double coefficient = 2.0 * std::cos(2.0 * 3.141592653589793 * frequency / kSampleRate);
+  double previous = 0.0;
+  double beforePrevious = 0.0;
+  for (size_t frame = startFrame; frame < endFrame; ++frame) {
+    const double current = stereo[frame * kChannels] + coefficient * previous - beforePrevious;
+    beforePrevious = previous;
+    previous = current;
+  }
+  return previous * previous + beforePrevious * beforePrevious - coefficient * previous * beforePrevious;
+}
+
+float largestStep(const std::vector<float>& stereo, size_t startFrame, size_t endFrame) {
+  float step = 0.0F;
+  for (size_t frame = std::max<size_t>(1, startFrame); frame < endFrame; ++frame) {
+    step = std::max(step, std::abs(stereo[frame * kChannels] - stereo[(frame - 1) * kChannels]));
+  }
+  return step;
+}
+
+json testPad() {
+  // Fade in, a key change from C to A with a crossfade, then fade out: no jumps, the right
+  // notes, and silence once the reverb tail is over.
+  auto synth = std::make_unique<pad::Synth>();
+  pad::Controls controls;
+  controls.volume.store(1.0F);
+  controls.brightness.store(1.0F);
+  controls.fadeSeconds.store(1.0F);
+  controls.texture.store(pad::kBright);
+  std::vector<float> audio;
+  std::vector<float> block(512 * kChannels);
+  bool finite = true;
+  const auto run = [&](double seconds) {
+    for (size_t frame = 0; frame < static_cast<size_t>(seconds * kSampleRate); frame += 512) {
+      std::fill(block.begin(), block.end(), 0.0F);
+      synth->render(block.data(), 512, kSampleRate, controls);
+      for (const float sample : block) finite = finite && std::isfinite(sample);
+      audio.insert(audio.end(), block.begin(), block.end());
+    }
+  };
+  const auto frames = [&audio] { return audio.size() / kChannels; };
+  controls.key.store(0);
+  controls.enabled.store(true);
+  run(2.0);
+  const size_t changeFrame = frames();
+  controls.key.store(9);
+  run(2.0);
+  const size_t offFrame = frames();
+  controls.enabled.store(false);
+  run(4.5);
+  const bool silentAfterTail = !synth->render(block.data(), 512, kSampleRate, controls);
+
+  float peak = 0.0F;
+  for (const float sample : audio) peak = std::max(peak, std::abs(sample));
+  // The warm texture at full volume and brightness must not clip either.
+  auto warm = std::make_unique<pad::Synth>();
+  pad::Controls warmControls;
+  warmControls.volume.store(1.0F);
+  warmControls.brightness.store(1.0F);
+  warmControls.fadeSeconds.store(1.0F);
+  warmControls.enabled.store(true);
+  for (int buffer = 0; buffer < 300; ++buffer) {
+    warm->render(block.data(), 512, kSampleRate, warmControls);
+    for (const float sample : block) peak = std::max(peak, std::abs(sample));
+  }
+  const double cBefore = toneEnergy(audio, changeFrame - kSampleRate / 2, changeFrame, 130.81);
+  const double aBefore = toneEnergy(audio, changeFrame - kSampleRate / 2, changeFrame, 220.0);
+  const double cAfter = toneEnergy(audio, offFrame - kSampleRate / 2, offFrame, 130.81);
+  const double aAfter = toneEnergy(audio, offFrame - kSampleRate / 2, offFrame, 220.0);
+  const float steadyStep = largestStep(audio, changeFrame - kSampleRate, changeFrame);
+  const float crossfadeStep = largestStep(audio, changeFrame, changeFrame + kSampleRate);
+  const float startStep = largestStep(audio, 0, kSampleRate / 10);
+  const float endLevel = largestStep(audio, frames() - kSampleRate / 10, frames());
+  const bool passed = finite && peak > 0.05F && peak <= 0.95F
+    && cBefore > 10.0 * aBefore && aAfter > 10.0 * cAfter
+    && crossfadeStep <= steadyStep * 1.5F + 0.002F
+    && startStep < steadyStep * 0.25F && endLevel < 0.0001F && silentAfterTail;
+  return {{"passed", passed}, {"peak", peak}, {"steadyStep", steadyStep}, {"crossfadeStep", crossfadeStep},
+    {"startStep", startStep}, {"cOverABefore", cBefore / std::max(aBefore, 1e-12)},
+    {"aOverCAfter", aAfter / std::max(cAfter, 1e-12)}, {"silentAfterTail", silentAfterTail}};
+}
+
+json testPadTransport() {
+  // The pad keeps sounding with the song stopped, and goes only to its own output.
+  auto engine = std::make_unique<AudioEngine>();
+  engine->outputChannels = 6;
+  engine->sampleRate = kSampleRate;
+  engine->pad.fadeSeconds.store(1.0F);
+  engine->pad.volume.store(1.0F);
+  engine->pad.outputChannel.store(3);
+  engine->pad.enabled.store(true);
+  std::vector<float> output(512 * 6);
+  std::vector<double> energy(6, 0.0);
+  const auto run = [&](int buffers) {
+    std::fill(energy.begin(), energy.end(), 0.0);
+    for (int buffer = 0; buffer < buffers; ++buffer) {
+      audioCallback(output.data(), nullptr, 512, 0.0, 0, engine.get());
+      for (size_t index = 0; index < output.size(); ++index) energy[index % 6] += output[index] * output[index];
+    }
+  };
+  run(100);
+  const bool stoppedPlays = energy[3] > 0.1;
+  const bool ownOutput = energy[0] == 0.0 && energy[1] == 0.0 && energy[2] == 0.0 && energy[4] == 0.0 && energy[5] == 0.0;
+  // A song starts and stops underneath: the pad does not notice.
+  std::atomic_store(&engine->tracks, std::shared_ptr<const TrackSet>(constantTracks(0.0F, kSampleRate)));
+  engine->duration.store(kSampleRate);
+  engine->playing.store(true);
+  engine->rampGain.store(1.0F);
+  engine->pendingTransport.store(kTransportStop);
+  run(20);
+  const bool survivesStop = energy[3] > 0.01 && !engine->playing.load();
+  // Missing outputs fall back to the master pair.
+  engine->pad.outputChannel.store(-8);
+  run(20);
+  const bool fallback = energy[0] > 0.01 && energy[1] > 0.01 && energy[3] == 0.0;
+  return {{"passed", stoppedPlays && ownOutput && survivesStop && fallback}, {"stoppedPlays", stoppedPlays},
+    {"ownOutput", ownOutput}, {"survivesStop", survivesStop}, {"fallback", fallback}};
 }
 
 json testDeclick() {
@@ -1716,6 +1869,7 @@ class EngineSession {
     else if (action == "mix") handleMix(request);
     else if (action == "loop") handleLoop(request);
     else if (action == "status") handleStatus();
+    else if (action == "pad") handlePad(request);
     else throw std::runtime_error("Comando de audio desconocido.");
   }
 
@@ -2097,6 +2251,36 @@ class EngineSession {
     engine_.loopEnd.store(end);
   }
 
+  // The pad plays on the open device and opens it when no song has been played yet. A device
+  // change in the settings reaches it with the next song, never by cutting the audio.
+  void handlePad(const json& request) {
+    const int key = request.value("key", engine_.pad.key.load());
+    const std::string texture = request.value("texture", std::string{"warm"});
+    const float volume = request.value("volume", engine_.pad.volume.load());
+    const float brightness = request.value("brightness", engine_.pad.brightness.load());
+    const float fadeSeconds = request.value("fadeSeconds", engine_.pad.fadeSeconds.load());
+    const int route = request.value("outputChannel", engine_.pad.outputChannel.load());
+    if (key < 0 || key > 11) throw std::runtime_error("La tonalidad del pad no es válida.");
+    if (texture != "warm" && texture != "bright") throw std::runtime_error("La textura del pad no es válida.");
+    if (!std::isfinite(volume) || volume < 0.0F || volume > 1.0F
+        || !std::isfinite(brightness) || brightness < 0.0F || brightness > 1.0F
+        || !std::isfinite(fadeSeconds) || fadeSeconds < 1.0F || fadeSeconds > 3.0F) {
+      throw std::runtime_error("La configuración del pad no es válida.");
+    }
+    const bool enabled = request.value("enabled", false);
+    if (enabled && (!engine_.audio || !engine_.audio->isStreamOpen())) ensureStream(request, true);
+    auto& controls = engine_.pad;
+    controls.volume.store(volume);
+    controls.brightness.store(brightness);
+    controls.fadeSeconds.store(fadeSeconds);
+    controls.outputChannel.store(route);
+    controls.texture.store(texture == "bright" ? pad::kBright : pad::kWarm);
+    controls.key.store(key);
+    controls.enabled.store(enabled);
+    const bool rerouted = engine_.audio && safeRoute(route, engine_.outputChannels) != route;
+    emit({{"event", "pad"}, {"enabled", enabled}, {"key", key}, {"rerouted", rerouted}});
+  }
+
   void handleStatus() {
     emit({{"event", "status"}, {"playing", engine_.playing.load()},
       {"positionFrames", engine_.position.load()}, {"durationFrames", engine_.duration.load()},
@@ -2181,7 +2365,9 @@ int main(int argc, char** argv) {
     {"--test-loop-crossfade", testLoopCrossfade},
     {"--test-declick", testDeclick},
     {"--test-track-cache", testTrackCache},
-    {"--test-transposed-cache", testTransposedCache}
+    {"--test-transposed-cache", testTransposedCache},
+    {"--test-pad", testPad},
+    {"--test-pad-transport", testPadTransport}
   };
   try {
     if (argc >= 2 && std::string(argv[1]) == "--list-devices") {

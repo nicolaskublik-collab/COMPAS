@@ -392,6 +392,7 @@
                   <option value="regionEnd">Marcar fin de región</option>
                   <option value="startCued">Iniciar canción en espera</option>
                   <option value="cancelCue">Cancelar canción en espera</option>
+                  <option value="padToggle">Encender o apagar el pad</option>
                 </select>
               </div>
               <div class="midi-learn-actions">
@@ -423,7 +424,7 @@
                   <option value="next">Siguiente canción</option><option value="previous">Canción anterior</option>
                   <option value="restart">Reiniciar canción</option><option value="addMarker">Agregar punto</option>
                   <option value="regionStart">Marcar inicio de región</option><option value="regionEnd">Marcar fin de región</option>
-                  <option value="startCued">Iniciar canción en espera</option><option value="cancelCue">Cancelar canción en espera</option>
+                  <option value="startCued">Iniciar canción en espera</option><option value="cancelCue">Cancelar canción en espera</option><option value="padToggle">Encender o apagar el pad</option>
                 </select>
               </div>
               <div class="midi-learn-actions">
@@ -636,6 +637,33 @@
           <p class="session-audio-note">ASIO y WASAPI disponibles. Configura MIDI Learn en Ajustes.</p>
         </section>
 
+        <section class="tool-card pad-card" id="pad-card" aria-labelledby="pad-heading" data-active="false">
+          <div class="tool-card-heading">
+            <div class="tool-icon pad-tool-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none"><path d="M3 15c3-6 5-6 9 0s6 6 9 0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M3 9.5c3-4 5-4 9 0s6 4 9 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity=".55"/></svg>
+            </div>
+            <div class="tool-title">
+              <h3 id="pad-heading">Pad ambiental</h3>
+              <span id="pad-state">Apagado</span>
+            </div>
+            <button class="pad-power" id="pad-power" type="button" aria-pressed="false">Encender</button>
+          </div>
+          <details class="section-help pad-help"><summary aria-label="Ayuda sobre el pad">?</summary><p>Un colchón de sonido continuo para tocar entre canciones o debajo de la secuencia. Tiene su propio encendido y sigue sonando aunque detengas o cambies la canción. Al elegir otra nota, la anterior se desvanece mientras entra la nueva durante el tiempo de «Transición», que también se usa al encender y apagar. «Brillo» abre o cierra el filtro; «Salida» funciona igual que en las pistas. Con «Seguir la tonalidad de la canción», el pad cambia solo a la nota de la canción que eliges o inicias.</p></details>
+          <div class="pad-keys" role="group" aria-label="Nota del pad"><button type="button" data-pad-key="0" aria-pressed="false">C</button><button type="button" data-pad-key="1" aria-pressed="false">C♯</button><button type="button" data-pad-key="2" aria-pressed="false">D</button><button type="button" data-pad-key="3" aria-pressed="false">D♯</button><button type="button" data-pad-key="4" aria-pressed="false">E</button><button type="button" data-pad-key="5" aria-pressed="false">F</button><button type="button" data-pad-key="6" aria-pressed="false">F♯</button><button type="button" data-pad-key="7" aria-pressed="false">G</button><button type="button" data-pad-key="8" aria-pressed="false">G♯</button><button type="button" data-pad-key="9" aria-pressed="false">A</button><button type="button" data-pad-key="10" aria-pressed="false">A♯</button><button type="button" data-pad-key="11" aria-pressed="false">B</button></div>
+          <div class="pad-texture" role="group" aria-label="Textura del pad">
+            <button type="button" data-pad-texture="warm" aria-pressed="true">Cálido</button>
+            <button type="button" data-pad-texture="bright" aria-pressed="false">Brillante</button>
+          </div>
+          <div class="pad-slider-label"><label for="pad-volume">Volumen</label><output id="pad-volume-value" for="pad-volume">60%</output></div>
+          <input id="pad-volume" class="range-input" type="range" min="0" max="100" value="60">
+          <div class="pad-slider-label"><label for="pad-brightness">Brillo (filtro paso bajo)</label><output id="pad-brightness-value" for="pad-brightness">50%</output></div>
+          <input id="pad-brightness" class="range-input" type="range" min="0" max="100" value="50">
+          <div class="pad-slider-label"><label for="pad-fade">Transición</label><output id="pad-fade-value" for="pad-fade">2 s</output></div>
+          <input id="pad-fade" class="range-input" type="range" min="1" max="3" step="0.5" value="2">
+          <div class="setting-row pad-route"><label for="pad-output">Salida</label><select id="pad-output" aria-label="Salida del pad"></select></div>
+          <label class="pad-follow"><input id="pad-follow" type="checkbox"> Seguir la tonalidad de la canción</label>
+        </section>
+
         <div class="mixer-tip">
           <span class="tip-mark" aria-hidden="true">✦</span>
           <p><strong>Consejo para el directo</strong><br>Prueba tus niveles antes de que comience el servicio.</p>
@@ -653,6 +681,7 @@
       <ul>
         <li><strong>Setlists:</strong> ordena las canciones con ↑/↓; usa el botón Setlist actual para volver a la lista.</li>
         <li><strong>Teclado:</strong> Espacio reproduce/pausa, las flechas recorren canciones y 1–9 selecciona su número. Puedes personalizar acciones con Key Learn.</li>
+        <li><strong>Pad ambiental:</strong> en la columna derecha del reproductor. Enciéndelo con su botón (o con la acción «Encender o apagar el pad» en Key Learn o MIDI Learn), elige una de las 12 notas y la textura. Sigue sonando aunque detengas la secuencia; al cambiar de nota hace un fundido de 1 a 3 segundos. Tiene volumen, brillo (filtro) y salida propios.</li>
         <li><strong>Canción en espera:</strong> con música sonando, las flechas, los números o un clic en la lista no cortan la canción actual: dejan la elegida «en espera» y la preparan. Espacio (o «Iniciar ahora») la arranca con un fundido corto; Esc la cancela. Si la canción actual termina o la detienes, la que estaba en espera queda lista y arranca con Espacio. Si no eliges ninguna, la siguiente del setlist se carga sola unos segundos después de empezar cada canción («SIGUIENTE · CARGADA»).</li>
         <li><strong>Forma de onda:</strong> haz clic para buscar, crea puntos y regiones, y activa Repetir para que una región suene en bucle sin cortes.</li>
         <li><strong>Tonalidad:</strong> elige un tono destino. Si la música está sonando, sigue el tono anterior hasta que el nuevo está listo y cambia sin volver atrás. Las pistas protegidas y el click mantienen su pitch. Cada tono se procesa una sola vez: después queda guardado y carga casi al instante.</li>

@@ -102,8 +102,25 @@ const elements = {
   cueCancelButton: document.querySelector('#cue-cancel-button'),
   missingBanner: document.querySelector('#missing-files-banner'),
   missingText: document.querySelector('#missing-files-text'),
-  locateMissingButton: document.querySelector('#locate-missing-button')
+  locateMissingButton: document.querySelector('#locate-missing-button'),
+  padCard: document.querySelector('#pad-card'),
+  padPower: document.querySelector('#pad-power'),
+  padState: document.querySelector('#pad-state'),
+  padKeys: document.querySelector('.pad-keys'),
+  padTexture: document.querySelector('.pad-texture'),
+  padVolume: document.querySelector('#pad-volume'),
+  padVolumeValue: document.querySelector('#pad-volume-value'),
+  padBrightness: document.querySelector('#pad-brightness'),
+  padBrightnessValue: document.querySelector('#pad-brightness-value'),
+  padFade: document.querySelector('#pad-fade'),
+  padFadeValue: document.querySelector('#pad-fade-value'),
+  padOutput: document.querySelector('#pad-output'),
+  padFollow: document.querySelector('#pad-follow')
 };
+
+const DEFAULT_PAD = Object.freeze({
+  key: 0, texture: 'warm', volume: 0.6, brightness: 0.5, fadeSeconds: 2, outputChannel: -1, followSong: false
+});
 
 const state = {
   library: { songs: [], setlists: [] },
@@ -115,7 +132,9 @@ const state = {
   duration: 0,
   timer: null,
   saveTimer: null,
-  settings: { selectedAudioApi: 'asio', selectedAudioDevice: '', selectedAudioDeviceName: '', selectedSampleRate: 0, bufferFrames: 512, midiMappings: [], keyMappings: [] },
+  settings: { selectedAudioApi: 'asio', selectedAudioDevice: '', selectedAudioDeviceName: '', selectedSampleRate: 0, bufferFrames: 512, midiMappings: [], keyMappings: [], pad: { ...DEFAULT_PAD } },
+  padEnabled: false,
+  padSaveTimer: null,
   audioDevices: [],
   audioPrepared: false,
   pitchRefreshTimer: null,
@@ -1010,7 +1029,8 @@ function renderMidiMappings() {
     play: 'Reproducir / pausar', stop: 'Detener', next: 'Siguiente canción',
     previous: 'Canción anterior', restart: 'Reiniciar canción', addMarker: 'Agregar punto',
     regionStart: 'Marcar inicio de región', regionEnd: 'Marcar fin de región',
-    startCued: 'Iniciar canción en espera', cancelCue: 'Cancelar canción en espera'
+    startCued: 'Iniciar canción en espera', cancelCue: 'Cancelar canción en espera',
+    padToggle: 'Encender o apagar el pad'
   };
   for (const mapping of state.settings.midiMappings) {
     const item = document.createElement('li');
@@ -1038,7 +1058,8 @@ function renderKeyboardMappings() {
     play: 'Reproducir / pausar', stop: 'Detener', next: 'Siguiente canción',
     previous: 'Canción anterior', restart: 'Reiniciar canción', addMarker: 'Agregar punto',
     regionStart: 'Marcar inicio de región', regionEnd: 'Marcar fin de región',
-    startCued: 'Iniciar canción en espera', cancelCue: 'Cancelar canción en espera'
+    startCued: 'Iniciar canción en espera', cancelCue: 'Cancelar canción en espera',
+    padToggle: 'Encender o apagar el pad'
   };
   for (const mapping of state.settings.keyMappings) {
     const item = document.createElement('li');
@@ -1125,6 +1146,7 @@ async function refreshAsioDrivers() {
       ? 'El ruteo por pista ya está disponible: master estéreo, mono o par estéreo.'
       : 'Selecciona un dispositivo para habilitar las salidas por pista.';
     renderTracks();
+    renderPadOutputs();
     await persistSettings();
   } catch (error) {
     elements.audioDriverStatus.textContent = `No se pudieron consultar los dispositivos ${api.toUpperCase()}: ${error.message}`;
@@ -1173,6 +1195,10 @@ function executeMidiAction(action) {
   }
   if (action === 'cancelCue') {
     cancelCue();
+    return;
+  }
+  if (action === 'padToggle') {
+    togglePad();
     return;
   }
   if (action === 'stop') {
@@ -1597,6 +1623,7 @@ function selectSong(songId) {
   setTransportButton(false);
   const song = selectedSong();
   if (song) setStatus(`«${song.name}» seleccionada.`);
+  followSongWithPad(song);
   schedulePrepare(songId);
 }
 
@@ -2797,6 +2824,7 @@ window.multitracks.onAudioEvent((event) => {
         : `Reproduciendo por ${state.settings.selectedAudioApi.toUpperCase()}.`)}${rerouted}`);
     state.lastCacheWarning = '';
     drawWaveform(true);
+    followSongWithPad(song);
     return;
   }
   if (event.event === 'resumed') {
@@ -2847,8 +2875,14 @@ window.multitracks.onAudioEvent((event) => {
     handleSongEnded();
     return;
   }
+  if (event.event === 'pad') {
+    if (event.rerouted) setStatus('La interfaz no tiene la salida elegida para el pad: suena por el master.');
+    return;
+  }
   if (event.event === 'engine-exit') {
     clearBackgroundSong();
+    state.padEnabled = false;
+    renderPad();
     state.isPlaying = false;
     state.audioPrepared = false;
     state.startingSongId = null;
@@ -2901,6 +2935,118 @@ window.multitracks.onAudioEvent((event) => {
   }
 });
 
+// --- Ambient pad -------------------------------------------------------------------------
+// The engine synthesizes the pad on its own route, independent of the song transport. The
+// pad always starts switched off; its key, texture and mix are kept in the settings.
+const PAD_KEY_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+const KEY_ROOTS = { C: 0, 'C#': 1, Db: 1, D: 2, 'D#': 3, Eb: 3, E: 4, F: 5, 'F#': 6, Gb: 6, G: 7, 'G#': 8, Ab: 8, A: 9, 'A#': 10, Bb: 10, B: 11 };
+
+function padSettings() {
+  return { ...DEFAULT_PAD, ...(state.settings.pad ?? {}) };
+}
+
+function setRangeProgress(input) {
+  const min = Number(input.min) || 0;
+  const max = Number(input.max) || 100;
+  input.style.setProperty('--range-progress', `${((Number(input.value) - min) / (max - min)) * 100}%`);
+}
+
+function renderPad() {
+  const pad = padSettings();
+  const keyName = PAD_KEY_NAMES[pad.key];
+  elements.padCard.dataset.active = String(state.padEnabled);
+  elements.padPower.setAttribute('aria-pressed', String(state.padEnabled));
+  elements.padPower.textContent = state.padEnabled ? 'Apagar' : 'Encender';
+  elements.padState.textContent = state.padEnabled
+    ? `Sonando en ${keyName} · ${pad.texture === 'bright' ? 'brillante' : 'cálido'}`
+    : `Apagado · ${keyName}`;
+  for (const button of elements.padKeys.querySelectorAll('[data-pad-key]')) {
+    button.setAttribute('aria-pressed', String(Number(button.dataset.padKey) === pad.key));
+  }
+  for (const button of elements.padTexture.querySelectorAll('[data-pad-texture]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.padTexture === pad.texture));
+  }
+  elements.padVolume.value = String(Math.round(pad.volume * 100));
+  elements.padVolumeValue.value = `${Math.round(pad.volume * 100)}%`;
+  elements.padBrightness.value = String(Math.round(pad.brightness * 100));
+  elements.padBrightnessValue.value = `${Math.round(pad.brightness * 100)}%`;
+  elements.padFade.value = String(pad.fadeSeconds);
+  elements.padFadeValue.value = `${pad.fadeSeconds.toLocaleString('es')} s`;
+  elements.padFollow.checked = pad.followSong;
+  for (const input of [elements.padVolume, elements.padBrightness, elements.padFade]) setRangeProgress(input);
+}
+
+// Separate from renderPad so dragging a slider never closes an open output list.
+function renderPadOutputs() {
+  elements.padOutput.innerHTML = renderOutputOptions(padSettings().outputChannel);
+}
+
+async function sendPad() {
+  try {
+    await window.multitracks.audioCommand({ action: 'pad', enabled: state.padEnabled, pad: padSettings() });
+  } catch (error) {
+    if (state.padEnabled) {
+      state.padEnabled = false;
+      renderPad();
+    }
+    setStatus(`No se pudo usar el pad: ${error.message}`);
+  }
+}
+
+function schedulePadSave() {
+  window.clearTimeout(state.padSaveTimer);
+  state.padSaveTimer = window.setTimeout(() => persistSettings(), 400);
+}
+
+function updatePad(changes) {
+  state.settings.pad = { ...padSettings(), ...changes };
+  renderPad();
+  if (state.padEnabled) sendPad();
+  schedulePadSave();
+}
+
+function togglePad() {
+  state.padEnabled = !state.padEnabled;
+  renderPad();
+  sendPad();
+  setStatus(state.padEnabled
+    ? `Pad encendido en ${PAD_KEY_NAMES[padSettings().key]}.`
+    : 'Pad apagándose con un fundido.');
+}
+
+function padKeyForSong(song) {
+  const name = (song?.pitchTargetKey || song?.key || '').replace(/m$/, '');
+  return KEY_ROOTS[name] ?? null;
+}
+
+// With "Seguir la tonalidad de la canción" the pad moves to the key of the song that is
+// chosen or started (the target key when the song is transposed).
+function followSongWithPad(song) {
+  const pad = padSettings();
+  if (!pad.followSong) return;
+  const key = padKeyForSong(song);
+  if (key === null || key === pad.key) return;
+  updatePad({ key });
+}
+
+elements.padPower.addEventListener('click', togglePad);
+elements.padKeys.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-pad-key]');
+  if (button) updatePad({ key: Number(button.dataset.padKey) });
+});
+elements.padTexture.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-pad-texture]');
+  if (button) updatePad({ texture: button.dataset.padTexture });
+});
+elements.padVolume.addEventListener('input', () => updatePad({ volume: Number(elements.padVolume.value) / 100 }));
+elements.padBrightness.addEventListener('input', () => updatePad({ brightness: Number(elements.padBrightness.value) / 100 }));
+elements.padFade.addEventListener('input', () => updatePad({ fadeSeconds: Number(elements.padFade.value) }));
+elements.padOutput.addEventListener('change', () => updatePad({ outputChannel: Number(elements.padOutput.value) }));
+elements.padFollow.addEventListener('change', () => {
+  updatePad({ followSong: elements.padFollow.checked });
+  if (elements.padFollow.checked) followSongWithPad(selectedSong());
+});
+
 window.multitracks.loadLibrary().then((library) => {
   state.library = library;
   state.activeSetlistId = library.setlists[0]?.id ?? null;
@@ -2922,8 +3068,11 @@ window.multitracks.loadLibrary().then((library) => {
   };
   elements.audioApiSelect.value = state.settings.selectedAudioApi;
   elements.audioBufferSize.value = String(state.settings.bufferFrames);
+  state.settings.pad = { ...DEFAULT_PAD, ...(loadedSettings.pad ?? {}) };
   renderMidiMappings();
   renderKeyboardMappings();
+  renderPad();
+  renderPadOutputs();
   return refreshAsioDrivers();
 }).catch((error) => {
   setStatus(`No se pudieron cargar la biblioteca y la configuración: ${error.message}`);
