@@ -5,6 +5,7 @@ const { spawnSync } = require('node:child_process');
 const engine = path.resolve(__dirname, '..', 'native', 'build', 'Release', 'compas-audio.exe');
 const tests = [
   'pitch',
+  'pitch-alignment',
   'tempo-sync',
   'tempo-sync-opt-in',
   'shared-tempo-ratio',

@@ -322,12 +322,14 @@ void processSamples(std::vector<float>& samples, int semitones, double durationR
   signalsmith::stretch::SignalsmithStretch<float> stretcher;
   stretcher.presetDefault(kChannels, static_cast<float>(sampleRate));
   stretcher.setTransposeSemitones(static_cast<float>(semitones));
-  if (std::abs(durationRatio - 1.0) >= 0.001) {
-    if (!stretcher.exact(inputChannels, static_cast<int>(frames), outputChannels, static_cast<int>(outputFrames))) {
+  // exact() compensates the stretcher's own delay (about 120 ms). With process() a transposed
+  // stem played that much behind the click and the protected guide.
+  if (!stretcher.exact(inputChannels, static_cast<int>(frames), outputChannels, static_cast<int>(outputFrames))) {
+    if (std::abs(durationRatio - 1.0) >= 0.001) {
       throw std::runtime_error("La pista es demasiado corta para sincronizar su tempo sin alterar el tono.");
     }
-  } else {
-    stretcher.process(inputChannels, static_cast<int>(frames), outputChannels, static_cast<int>(outputFrames));
+    // A fraction of a second of audio is too short to transpose: it stays as it is.
+    output = std::move(input);
   }
 
   input.clear();
@@ -389,6 +391,79 @@ json testPitchShift() {
     {"inputFrames", frames},
     {"outputFrames", samples.size() / kChannels}
   };
+}
+
+// Short 1 kHz bursts every half second (times spacing), like a click or a drum hit.
+std::vector<float> makeHits(size_t frames, double spacing = 1.0) {
+  std::vector<float> samples(frames * kChannels, 0.0F);
+  constexpr size_t burst = kSampleRate / 100;
+  const auto period = static_cast<size_t>(kSampleRate / 2 * spacing);
+  for (size_t start = period / 2; start + burst < frames; start += period) {
+    for (size_t offset = 0; offset < burst; ++offset) {
+      const float value = 0.8F * static_cast<float>(std::sin(6.283185307179586 * 1000.0 * offset / kSampleRate))
+        * (1.0F - static_cast<float>(offset) / burst);
+      samples[(start + offset) * kChannels] = value;
+      samples[(start + offset) * kChannels + 1] = value;
+    }
+  }
+  return samples;
+}
+
+// Energy per millisecond, for comparing where the hits fall.
+std::vector<double> millisecondEnvelope(const std::vector<float>& samples) {
+  constexpr size_t window = kSampleRate / 1000;
+  std::vector<double> envelope(samples.size() / kChannels / window, 0.0);
+  for (size_t index = 0; index < envelope.size(); ++index) {
+    for (size_t frame = index * window; frame < (index + 1) * window; ++frame) {
+      envelope[index] += samples[frame * kChannels] * samples[frame * kChannels];
+    }
+  }
+  return envelope;
+}
+
+// Lag (ms) at which the processed audio lines up best with the original.
+int bestLagMilliseconds(const std::vector<float>& original, const std::vector<float>& processed) {
+  const auto first = millisecondEnvelope(original);
+  const auto second = millisecondEnvelope(processed);
+  int bestLag = 0;
+  double bestScore = -1.0;
+  for (int lag = -300; lag <= 300; ++lag) {
+    double score = 0.0;
+    for (size_t index = 0; index < first.size(); ++index) {
+      const long long other = static_cast<long long>(index) + lag;
+      if (other >= 0 && other < static_cast<long long>(second.size())) score += first[index] * second[other];
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestLag = lag;
+    }
+  }
+  return bestLag;
+}
+
+json testPitchAlignment() {
+  // After a key change the hits must stay exactly where they were: a delay puts the
+  // transposed stems behind the click and the protected guide.
+  const std::vector<float> original = makeHits(kSampleRate * 4);
+  json lags = json::array();
+  bool aligned = true;
+  for (const int semitones : {-5, -2, 2, 7}) {
+    std::vector<float> shifted = original;
+    processSamples(shifted, semitones, 1.0, kSampleRate);
+    const int lag = bestLagMilliseconds(original, shifted);
+    lags.push_back(lag);
+    aligned = aligned && std::abs(lag) <= 2 && shifted.size() == original.size();
+  }
+  // With tempo sync the hits move to the new tempo, still without a delay.
+  for (const double ratio : {0.9, 1.1}) {
+    std::vector<float> stretched = original;
+    processSamples(stretched, 2, ratio, kSampleRate);
+    const auto expected = makeHits(stretched.size() / kChannels, ratio);
+    const int lag = bestLagMilliseconds(expected, stretched);
+    lags.push_back(lag);
+    aligned = aligned && std::abs(lag) <= 2;
+  }
+  return {{"passed", aligned}, {"lagMilliseconds", lags}};
 }
 
 json testTempoSync() {
@@ -699,7 +774,8 @@ std::filesystem::path cacheFilePath(const std::string& cacheDirectory, const std
                                     const CacheVariant& variant) {
   std::string name = cacheKey;
   if (!variant.isBase()) {
-    name += ".p" + std::to_string(variant.semitones) + ".t" + std::to_string(variant.ratioCode());
+    // v2: processed with the delay compensated. Older transposed files are ignored and pruned.
+    name += ".p" + std::to_string(variant.semitones) + ".t" + std::to_string(variant.ratioCode()) + ".v2";
   }
   return std::filesystem::u8path(cacheDirectory) / (name + ".cmpcache");
 }
@@ -2092,6 +2168,7 @@ void runEngine() {
 int main(int argc, char** argv) {
   const std::vector<std::pair<std::string, json (*)()>> tests = {
     {"--test-pitch", testPitchShift},
+    {"--test-pitch-alignment", testPitchAlignment},
     {"--test-tempo-sync", testTempoSync},
     {"--test-tempo-sync-opt-in", testTempoSyncOptIn},
     {"--test-shared-tempo-ratio", testSharedTempoRatio},
