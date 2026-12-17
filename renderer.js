@@ -75,6 +75,23 @@ const elements = {
   settingsReturnButton: document.querySelector('.settings-return'),
   mixerPanel: document.querySelector('.mixer-panel'),
   audioApiSelect: document.querySelector('#audio-api-select'),
+  outputProfilesList: document.querySelector('#output-profiles-list'),
+  setupOpen: document.querySelector('#setup-open'),
+  setupDialog: document.querySelector('#setup-dialog'),
+  setupClose: document.querySelector('#setup-close'),
+  setupApi: document.querySelector('#setup-api'),
+  setupDevice: document.querySelector('#setup-device'),
+  setupRefresh: document.querySelector('#setup-refresh'),
+  setupCount: document.querySelector('#setup-count'),
+  setupOutputs: document.querySelector('#setup-outputs'),
+  setupTest: document.querySelector('#setup-test'),
+  setupMusic: document.querySelector('#setup-music'),
+  setupClick: document.querySelector('#setup-click'),
+  setupGuide: document.querySelector('#setup-guide'),
+  setupWarning: document.querySelector('#setup-warning'),
+  setupName: document.querySelector('#setup-name'),
+  setupStatus: document.querySelector('#setup-status'),
+  setupSave: document.querySelector('#setup-save'),
   asioDriverSelect: document.querySelector('#asio-driver-select'),
   audioSampleRate: document.querySelector('#audio-sample-rate'),
   audioBufferSize: document.querySelector('#audio-buffer-size'),
@@ -137,7 +154,7 @@ const state = {
   duration: 0,
   timer: null,
   saveTimer: null,
-  settings: { selectedAudioApi: 'asio', selectedAudioDevice: '', selectedAudioDeviceName: '', selectedSampleRate: 0, bufferFrames: 512, midiMappings: [], keyMappings: [], pad: { ...DEFAULT_PAD } },
+  settings: { selectedAudioApi: 'asio', selectedAudioDevice: '', selectedAudioDeviceName: '', selectedSampleRate: 0, bufferFrames: 512, midiMappings: [], keyMappings: [], pad: { ...DEFAULT_PAD }, outputProfiles: [], activeProfileId: '' },
   padEnabled: false,
   padSaveTimer: null,
   audioDevices: [],
@@ -1016,12 +1033,17 @@ window.addEventListener('beforeunload', () => {
 
 function renderOutputOptions(selectedChannel) {
   const selected = Number.isInteger(selectedChannel) ? selectedChannel : -1;
-  const options = [`<option value="-1"${selected === -1 ? ' selected' : ''}>Master · estéreo</option>`];
   const device = state.audioDevices.find((item) => String(item.id) === state.settings.selectedAudioDevice);
-  for (let channel = 0; channel < (device?.outputChannels ?? 0); channel += 1) {
+  return `<option value="-1"${selected === -1 ? ' selected' : ''}>Master · estéreo</option>${physicalOutputOptions(device?.outputChannels ?? 0, selected)}`;
+}
+
+// Every mono output and stereo pair that an interface with that many outputs offers.
+function physicalOutputOptions(outputChannels, selected) {
+  const options = [];
+  for (let channel = 0; channel < outputChannels; channel += 1) {
     options.push(`<option value="${channel}"${selected === channel ? ' selected' : ''}>Salida ${channel + 1} · mono</option>`);
   }
-  for (let channel = 0; channel + 1 < (device?.outputChannels ?? 0); channel += 1) {
+  for (let channel = 0; channel + 1 < outputChannels; channel += 1) {
     const route = -(channel + 2);
     options.push(`<option value="${route}"${selected === route ? ' selected' : ''}>Salidas ${channel + 1}–${channel + 2} · estéreo</option>`);
   }
@@ -1125,7 +1147,12 @@ async function refreshAsioDrivers() {
     if (savedName && chosen?.name !== savedName) {
       chosen = devices.find((device) => device.name === savedName) ?? chosen;
     }
-    if (!chosen) chosen = devices.find((device) => device.isDefault) ?? devices[0];
+    // With a profile in use, its interface is the only right answer: the computer's own
+    // speakers are never picked in its place.
+    const profileMatch = findConnectedProfile(api, devices);
+    if (profileMatch) chosen = profileMatch.device;
+    else if (activeOutputProfile()) chosen = undefined;
+    if (!chosen && !activeOutputProfile()) chosen = devices.find((device) => device.isDefault) ?? devices[0];
     state.settings.selectedAudioDevice = chosen ? String(chosen.id) : '';
     if (chosen && (!savedName || devices.some((device) => device.name === savedName))) {
       state.settings.selectedAudioDeviceName = chosen.name;
@@ -1155,6 +1182,13 @@ async function refreshAsioDrivers() {
     renderTracks();
     renderPadOutputs();
     await persistSettings();
+    if (profileMatch && profileMatch.profile.id !== state.settings.activeProfileId) {
+      await applyOutputProfile(profileMatch.profile, profileMatch.device, false);
+      setStatus(`Interfaz reconocida: perfil «${profileMatch.profile.name}» activado.`);
+    } else if (!profileMatch && activeOutputProfile()) {
+      setStatus(`No encuentro la interfaz de «${activeOutputProfile().name}». Conéctala y pulsa Reproducir.`);
+    }
+    renderOutputProfiles();
   } catch (error) {
     elements.audioDriverStatus.textContent = `No se pudieron consultar los dispositivos ${api.toUpperCase()}: ${error.message}`;
   }
@@ -1496,8 +1530,12 @@ async function startPlayback() {
     return false;
   }
 
+  // The interface may have been connected after opening the app.
+  if (!state.settings.selectedAudioDevice) await refreshAsioDrivers();
   if (!state.settings.selectedAudioDevice) {
-    setStatus('Selecciona un dispositivo de audio en Configuración.');
+    setStatus(activeOutputProfile()
+      ? `Conecta la interfaz de «${activeOutputProfile().name}» y vuelve a pulsar Reproducir.`
+      : 'Configura la interfaz con «Configurar salidas», en Configuración.');
     return false;
   }
   if (missingCountForSong(song.id) > 0) {
@@ -2514,6 +2552,7 @@ elements.audioApiSelect.addEventListener('change', async () => {
   state.settings.selectedAudioDevice = '';
   state.settings.selectedAudioDeviceName = '';
   state.settings.selectedSampleRate = 0;
+  state.settings.activeProfileId = '';
   await persistSettings();
   await refreshAsioDrivers();
 });
@@ -2523,6 +2562,9 @@ elements.asioDriverSelect.addEventListener('change', async () => {
   state.settings.selectedAudioDevice = elements.asioDriverSelect.value;
   const device = state.audioDevices.find((item) => String(item.id) === state.settings.selectedAudioDevice);
   state.settings.selectedAudioDeviceName = device?.name ?? '';
+  // Chosen by hand: no profile decides the interface until one is used again.
+  state.settings.activeProfileId = '';
+  renderOutputProfiles();
   persistSettings();
   elements.asioChannelStatus.textContent = device
     ? `${device.name}: ${device.outputChannels} salidas · ${state.settings.selectedSampleRate || device.sampleRate} Hz · búfer ${state.settings.bufferFrames} muestras.`
@@ -2922,6 +2964,7 @@ window.multitracks.onAudioEvent((event) => {
     return;
   }
   if (event.event === 'error') {
+    if (elements.setupDialog.open) elements.setupStatus.textContent = event.message;
     if (event.songId && event.songId === state.backgroundSongId && event.songId !== selectedId
       && event.songId !== state.cuedSongId) {
       clearBackgroundSong();
@@ -3082,6 +3125,199 @@ elements.padFollow.addEventListener('change', () => {
   if (elements.padFollow.checked) followSongWithPad(selectedSong());
 });
 
+// --- Output setup assistant --------------------------------------------------------------
+// Picks an interface, lets each output be heard, and saves what goes where as a profile. The
+// right profile is chosen again by itself when its interface is connected.
+const setup = { devices: [], profileId: null };
+
+function activeOutputProfile() {
+  return state.settings.outputProfiles.find((profile) => profile.id === state.settings.activeProfileId) ?? null;
+}
+
+// Several interfaces share one driver name (all the Behringer UMC do), so the number of
+// outputs is part of the match.
+function findConnectedProfile(api, devices) {
+  const active = activeOutputProfile();
+  if (!active) return null;
+  for (const profile of [active, ...state.settings.outputProfiles]) {
+    const device = profile.api === api && devices.find((item) => item.name === profile.deviceName
+      && item.outputChannels === profile.outputChannels);
+    if (device) return { profile, device };
+  }
+  return null;
+}
+
+async function applyOutputProfile(profile, device, replaceAll) {
+  await saveLibraryNow();
+  const result = await window.multitracks.useProfile({ profile, deviceId: String(device.id), replaceAll });
+  state.library = result.library;
+  state.settings = { ...state.settings, ...result.settings };
+  renderAll();
+  renderOutputProfiles();
+}
+
+function describeRoute(route) {
+  return route >= 0 ? `salida ${route + 1}` : `salidas ${-route - 1}–${-route}`;
+}
+
+function renderOutputProfiles() {
+  const { outputProfiles, activeProfileId } = state.settings;
+  elements.outputProfilesList.innerHTML = outputProfiles.map((profile) => `<li>
+    <span><strong>${escapeText(profile.name)}</strong>${profile.id === activeProfileId ? ' · en uso' : ''}<br>${escapeText(profile.deviceName)} (${profile.outputChannels} salidas) · Música: ${describeRoute(profile.routes.music)} · Click: ${describeRoute(profile.routes.click)} · Guía: ${describeRoute(profile.routes.guide)}</span>
+    <button type="button" data-profile-edit="${escapeText(profile.id)}">Editar</button>
+    <button type="button" data-profile-remove="${escapeText(profile.id)}">Quitar</button></li>`).join('')
+    || '<li class="midi-empty">Todavía no hay perfiles guardados.</li>';
+}
+
+function setupDevice() {
+  return setup.devices.find((device) => String(device.id) === elements.setupDevice.value) ?? null;
+}
+
+// Sensible starting point: the click and the guide never share an output with the music.
+function suggestedRoutes(outputChannels) {
+  if (outputChannels >= 4) return { music: -2, click: 2, guide: 3 };
+  if (outputChannels === 3) return { music: 0, click: 1, guide: 2 };
+  return { music: 0, click: 1, guide: 1 };
+}
+
+function outputsOfRoute(route) {
+  return route >= 0 ? [route] : [-route - 2, -route - 1];
+}
+
+function renderSetupWarning() {
+  const music = outputsOfRoute(Number(elements.setupMusic.value));
+  const shared = [['click', elements.setupClick], ['guía', elements.setupGuide]]
+    .filter(([, select]) => outputsOfRoute(Number(select.value)).some((output) => music.includes(output)))
+    .map(([name]) => name);
+  elements.setupWarning.hidden = shared.length === 0 || !setupDevice();
+  elements.setupWarning.textContent = `Atención: ${shared.join(' y ')} en la misma salida que la música. Se escucharía por los parlantes.`;
+}
+
+function renderSetupDevice(routes) {
+  const device = setupDevice();
+  const count = device?.outputChannels ?? 0;
+  elements.setupOutputs.hidden = !device;
+  elements.setupSave.disabled = !device;
+  elements.setupCount.textContent = device ? `${count} salidas disponibles` : '';
+  elements.setupTest.innerHTML = Array.from({ length: count }, (_, output) =>
+    `<button class="button button-secondary" type="button" data-test-output="${output}">Salida ${output + 1}</button>`).join('');
+  const chosen = routes ?? suggestedRoutes(count);
+  elements.setupMusic.innerHTML = physicalOutputOptions(count, chosen.music);
+  elements.setupClick.innerHTML = physicalOutputOptions(count, chosen.click);
+  elements.setupGuide.innerHTML = physicalOutputOptions(count, chosen.guide);
+  renderSetupWarning();
+}
+
+async function loadSetupDevices(profile = null) {
+  const api = elements.setupApi.value;
+  elements.setupStatus.textContent = 'Buscando interfaces…';
+  elements.setupDevice.replaceChildren();
+  setup.devices = [];
+  renderSetupDevice();
+  try {
+    const devices = (await window.multitracks.listAudioDevices(api)).filter((device) => device.outputChannels >= 2);
+    if (api !== elements.setupApi.value) return;
+    setup.devices = devices;
+  } catch (error) {
+    elements.setupStatus.textContent = `No se pudieron consultar las interfaces: ${error.message}`;
+    return;
+  }
+  for (const device of setup.devices) elements.setupDevice.add(new Option(`${device.name} · ${device.outputChannels} salidas`, String(device.id)));
+  const match = profile && setup.devices.find((device) => device.name === profile.deviceName && device.outputChannels === profile.outputChannels);
+  if (match) elements.setupDevice.value = String(match.id);
+  renderSetupDevice(match ? profile.routes : null);
+  elements.setupStatus.textContent = setup.devices.length === 0
+    ? api === 'asio'
+      ? 'No hay interfaces ASIO conectadas. Conecta la interfaz e instala su driver, o elige WASAPI.'
+      : 'No hay salidas de audio disponibles.'
+    : profile && !match ? `La interfaz de «${profile.name}» no está conectada.` : '';
+}
+
+function openSetup(profile = null) {
+  if (state.isPlaying || state.startingSongId) {
+    setStatus('Detén la música antes de configurar las salidas.');
+    return;
+  }
+  // The assistant can open another interface: a paused song has to be loaded again.
+  if (state.audioPrepared) stopPlayback();
+  state.preparedSongId = null;
+  setup.profileId = profile?.id ?? null;
+  elements.setupApi.value = profile?.api ?? state.settings.selectedAudioApi;
+  elements.setupName.value = profile?.name ?? (state.settings.outputProfiles.length === 0 ? 'Iglesia' : '');
+  if (!elements.setupDialog.open) elements.setupDialog.showModal();
+  loadSetupDevices(profile);
+}
+
+async function saveSetup() {
+  const device = setupDevice();
+  const name = elements.setupName.value.trim();
+  if (!device) return;
+  if (!name) {
+    elements.setupStatus.textContent = 'Escribe un nombre, por ejemplo «Iglesia» o «Casa».';
+    elements.setupName.focus();
+    return;
+  }
+  const sameName = state.settings.outputProfiles.find((profile) => profile.name.toLowerCase() === name.toLowerCase());
+  const profile = {
+    id: setup.profileId ?? sameName?.id ?? crypto.randomUUID(),
+    name,
+    api: elements.setupApi.value,
+    deviceName: device.name,
+    outputChannels: device.outputChannels,
+    routes: {
+      music: Number(elements.setupMusic.value),
+      click: Number(elements.setupClick.value),
+      guide: Number(elements.setupGuide.value)
+    }
+  };
+  elements.setupSave.disabled = true;
+  try {
+    await applyOutputProfile(profile, device, true);
+    elements.audioApiSelect.value = profile.api;
+    elements.setupDialog.close();
+    await refreshAsioDrivers();
+    setStatus(`Perfil «${name}» guardado. Todas las canciones usan estas salidas.`);
+    if (state.selectedSongId) schedulePrepare(state.selectedSongId);
+  } catch (error) {
+    elements.setupStatus.textContent = `No se pudo guardar: ${error.message}`;
+  } finally {
+    elements.setupSave.disabled = false;
+  }
+}
+
+elements.setupOpen.addEventListener('click', () => openSetup());
+elements.setupClose.addEventListener('click', () => elements.setupDialog.close());
+elements.setupApi.addEventListener('change', () => loadSetupDevices());
+elements.setupRefresh.addEventListener('click', () => loadSetupDevices());
+elements.setupDevice.addEventListener('change', () => renderSetupDevice());
+elements.setupSave.addEventListener('click', saveSetup);
+for (const select of [elements.setupMusic, elements.setupClick, elements.setupGuide]) select.addEventListener('change', renderSetupWarning);
+elements.setupTest.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-test-output]');
+  if (!button) return;
+  const output = Number(button.dataset.testOutput);
+  elements.setupStatus.textContent = `Sonando por la salida ${output + 1}…`;
+  try {
+    await window.multitracks.audioCommand({ action: 'tone', api: elements.setupApi.value, deviceId: elements.setupDevice.value, output });
+  } catch (error) {
+    elements.setupStatus.textContent = `No se pudo probar la salida: ${error.message}`;
+  }
+});
+elements.outputProfilesList.addEventListener('click', (event) => {
+  const { profileEdit, profileRemove } = event.target.dataset;
+  const profile = state.settings.outputProfiles.find((item) => item.id === (profileEdit ?? profileRemove));
+  if (!profile) return;
+  if (profileEdit) {
+    openSetup(profile);
+    return;
+  }
+  if (!window.confirm(`¿Quitar el perfil «${profile.name}»? Las canciones conservan sus salidas actuales.`)) return;
+  state.settings.outputProfiles = state.settings.outputProfiles.filter((item) => item.id !== profile.id);
+  if (state.settings.activeProfileId === profile.id) state.settings.activeProfileId = '';
+  renderOutputProfiles();
+  persistSettings();
+});
+
 window.multitracks.loadLibrary().then((library) => {
   state.library = library;
   state.activeSetlistId = library.setlists[0]?.id ?? null;
@@ -3110,7 +3346,8 @@ window.multitracks.loadLibrary().then((library) => {
   renderPadOutputs();
   // Pedals and controllers work from the start, without opening the settings.
   if (state.settings.midiMappings.length > 0) enableMidi();
-  return refreshAsioDrivers();
+  const firstUse = !loadedSettings.selectedAudioDeviceName && !loadedSettings.selectedAudioDevice;
+  return refreshAsioDrivers().then(() => { if (firstUse) openSetup(); });
 }).then(() => window.multitracks.startupNotices()).then((notices) => {
   if (notices.length > 0) setStatus(notices.join(' '));
 }).catch((error) => {

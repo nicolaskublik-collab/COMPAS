@@ -148,6 +148,9 @@ struct AudioEngine {
   unsigned int bufferFrames{512};
   unsigned int requestedSampleRate{0};
   // Ambient pad: independent of the song transport, mixed into every buffer while audible.
+  // Test beeps for the setup assistant, on one physical output while nothing plays.
+  std::atomic<int> toneChannel{-1};
+  std::atomic<uint64_t> toneRemaining{0};
   pad::Controls pad;
   pad::Synth padSynth;
   std::vector<float> padBuffer = std::vector<float>(4096 * kChannels, 0.0F);
@@ -1378,6 +1381,25 @@ void mixPad(AudioEngine& engine, float* output, unsigned int frames, unsigned in
   }
 }
 
+// Three short beeps at a safe level (about -18 dBFS).
+void mixTone(AudioEngine& engine, float* output, unsigned int frames, unsigned int channels) {
+  const uint64_t remaining = engine.toneRemaining.load();
+  const int channel = engine.toneChannel.load();
+  if (remaining == 0 || channel < 0 || static_cast<unsigned int>(channel) >= channels) return;
+  const uint64_t beep = engine.sampleRate * 2 / 5;
+  const uint64_t audible = beep / 2;
+  const uint64_t fade = std::max<uint64_t>(1, engine.sampleRate / 100);
+  const uint64_t count = std::min<uint64_t>(remaining, frames);
+  for (uint64_t frame = 0; frame < count; ++frame) {
+    const uint64_t position = (beep * 3 - (remaining - frame)) % beep;
+    if (position >= audible) continue;
+    const float envelope = std::min(1.0F, static_cast<float>(std::min(position, audible - position)) / static_cast<float>(fade));
+    output[frame * channels + static_cast<size_t>(channel)] += 0.125F * envelope
+      * static_cast<float>(std::sin(6.283185307179586 * 660.0 * static_cast<double>(position) / engine.sampleRate));
+  }
+  engine.toneRemaining.store(remaining - count);
+}
+
 int audioCallback(void* outputBuffer, void*, unsigned int frames,
                   double, RtAudioStreamStatus, void* userData) {
   auto* engine = static_cast<AudioEngine*>(userData);
@@ -1388,6 +1410,7 @@ int audioCallback(void* outputBuffer, void*, unsigned int frames,
   applyPendingSwap(*engine);
   if (!engine->playing.load()) {
     engine->rampGain.store(0.0F);
+    mixTone(*engine, output, frames, channels);
     mixPad(*engine, output, frames, channels);
     return 0;
   }
@@ -1713,6 +1736,35 @@ json testPadTransport() {
     {"ownOutput", ownOutput}, {"survivesStop", survivesStop}, {"fallback", fallback}};
 }
 
+json testOutputTone() {
+  // The test beeps reach only the chosen output, at a moderate level, and end by themselves.
+  bool isolated = true;
+  bool audible = true;
+  float peak = 0.0F;
+  for (const unsigned int channels : {2U, 4U, 18U}) {
+    for (unsigned int target = 0; target < channels; ++target) {
+      auto engine = std::make_unique<AudioEngine>();
+      engine->outputChannels = channels;
+      engine->sampleRate = kSampleRate;
+      engine->toneChannel.store(static_cast<int>(target));
+      engine->toneRemaining.store(static_cast<uint64_t>(kSampleRate * 2 / 5) * 3);
+      std::vector<float> output(512 * channels);
+      double energy = 0.0;
+      for (int buffer = 0; buffer < 150; ++buffer) {
+        audioCallback(output.data(), nullptr, 512, 0.0, 0, engine.get());
+        for (size_t index = 0; index < output.size(); ++index) {
+          if (index % channels == target) energy += output[index] * output[index];
+          else isolated = isolated && output[index] == 0.0F;
+          peak = std::max(peak, std::abs(output[index]));
+        }
+      }
+      audible = audible && energy > 10.0 && engine->toneRemaining.load() == 0;
+    }
+  }
+  return {{"passed", isolated && audible && peak > 0.1F && peak <= 0.1251F}, {"isolated", isolated},
+    {"audible", audible}, {"peak", peak}};
+}
+
 json testDeclick() {
   AudioEngine engine;
   engine.outputChannels = 2;
@@ -1951,6 +2003,7 @@ class EngineSession {
     else if (action == "loop") handleLoop(request);
     else if (action == "status") handleStatus();
     else if (action == "pad") handlePad(request);
+    else if (action == "tone") handleTone(request);
     else throw std::runtime_error("Comando de audio desconocido.");
   }
 
@@ -2367,6 +2420,21 @@ class EngineSession {
     emit({{"event", "pad"}, {"enabled", enabled}, {"key", key}, {"rerouted", rerouted}});
   }
 
+  void handleTone(const json& request) {
+    if (engine_.playing.load() || (pending_ && pending_->playWhenReady)) {
+      throw std::runtime_error("Detén la música antes de probar las salidas.");
+    }
+    ensureStream(request, true);
+    const int output = request.at("output").get<int>();
+    if (output < 0 || static_cast<unsigned int>(output) >= engine_.outputChannels) {
+      throw std::runtime_error("La interfaz no tiene esa salida.");
+    }
+    engine_.toneRemaining.store(0);
+    engine_.toneChannel.store(output);
+    engine_.toneRemaining.store(static_cast<uint64_t>(engine_.sampleRate * 2 / 5) * 3);
+    emit({{"event", "tone"}, {"output", output}, {"outputChannels", engine_.outputChannels}});
+  }
+
   void handleStatus() {
     emit({{"event", "status"}, {"playing", engine_.playing.load()},
       {"positionFrames", engine_.position.load()}, {"durationFrames", engine_.duration.load()},
@@ -2452,6 +2520,7 @@ int main(int argc, char** argv) {
     {"--test-loop-crossfade", testLoopCrossfade},
     {"--test-declick", testDeclick},
     {"--test-watchdog", testWatchdog},
+    {"--test-output-tone", testOutputTone},
     {"--test-tempo-reference", testTempoReference},
     {"--test-track-cache", testTrackCache},
     {"--test-transposed-cache", testTransposedCache},

@@ -18,6 +18,7 @@ const tests = [
   'loop-crossfade',
   'declick',
   'watchdog',
+  'output-tone',
   'tempo-reference',
   'track-cache',
   'transposed-cache',

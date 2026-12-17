@@ -301,6 +301,8 @@
               <summary aria-label="Ayuda sobre audio, frecuencia y búfer">?</summary>
               <p>Usa el sample rate aceptado por tu interfaz. Un búfer menor reduce latencia, pero puede producir cortes; sube el tamaño si el audio no es estable. Detén la reproducción antes de cambiar estos parámetros.</p>
             </details>
+            <div class="output-profiles"><div class="output-profiles-heading"><h3>Perfiles de salida</h3><button class="button button-primary" id="setup-open" type="button">Configurar salidas</button></div>
+              <ul id="output-profiles-list" aria-label="Perfiles de salida"><li class="midi-empty">Todavía no hay perfiles guardados.</li></ul></div>
             <p class="settings-description">Selecciona un controlador ASIO o una salida WASAPI y asigna cada pista al master estéreo, a una salida mono o a un par estéreo.</p>
 
             <div class="settings-control-row">
@@ -676,6 +678,22 @@
         </div>
       </aside>
     </div>
+    <dialog class="help-dialog setup-dialog" id="setup-dialog" aria-labelledby="setup-heading">
+      <div class="help-dialog-heading"><div><p class="eyebrow">ASISTENTE</p><h2 id="setup-heading">Configurar salidas</h2></div><button class="button button-secondary" id="setup-close" type="button">Cancelar</button></div>
+      <section><h3>1. Elige la interfaz</h3>
+        <div class="settings-control-row"><div class="settings-field"><label for="setup-api">Sistema de audio</label><select id="setup-api"><option value="asio">ASIO</option><option value="wasapi">WASAPI</option></select></div><div class="settings-field"><label for="setup-device">Interfaz</label><select id="setup-device"></select></div><button class="button button-secondary" id="setup-refresh" type="button">Buscar</button></div>
+        <p class="settings-status" id="setup-count"></p></section>
+      <div id="setup-outputs" hidden>
+        <section><h3>2. Prueba cada salida</h3><p class="settings-status">Baja el volumen de los parlantes y pulsa una salida: se escuchan tres pitidos por ella.</p><div class="setup-test" id="setup-test"></div></section>
+        <section><h3>3. Qué sale por dónde</h3>
+          <div class="settings-control-row"><div class="settings-field"><label for="setup-music">Música</label><select id="setup-music"></select></div><div class="settings-field"><label for="setup-click">Click</label><select id="setup-click"></select></div><div class="settings-field"><label for="setup-guide">Guía</label><select id="setup-guide"></select></div></div>
+          <p class="settings-note" id="setup-warning" role="alert" hidden></p></section>
+        <section><h3>4. Ponle un nombre</h3><div class="settings-field"><label for="setup-name">Nombre del perfil</label><input id="setup-name" type="text" maxlength="60" placeholder="Iglesia, Casa…"></div>
+          <p class="settings-status">Al guardar, todas las canciones pasan a usar estas salidas, según el nombre de cada pista.</p></section>
+      </div>
+      <p class="settings-status" id="setup-status" role="status" aria-live="polite"></p>
+      <button class="button button-primary" id="setup-save" type="button" disabled>Guardar y usar</button>
+    </dialog>
     <dialog class="help-dialog" id="app-help-dialog" aria-labelledby="app-help-heading">
       <div class="help-dialog-heading"><div><p class="eyebrow">GUÍA RÁPIDA</p><h2 id="app-help-heading">Usar Compás en vivo</h2></div><button class="button button-secondary" id="close-help-dialog" type="button">Cerrar</button></div>
       <ul>
@@ -686,6 +704,7 @@
         <li><strong>Forma de onda:</strong> haz clic para buscar, crea puntos y regiones, y activa Repetir para que una región suene en bucle sin cortes.</li>
         <li><strong>Tonalidad:</strong> elige un tono destino. Si la música está sonando, sigue el tono anterior hasta que el nuevo está listo y cambia sin volver atrás. Las pistas protegidas y el click mantienen su pitch. Cada tono se procesa una sola vez: después queda guardado y carga casi al instante.</li>
         <li><strong>Otra computadora:</strong> si faltan archivos aparece un aviso con «Ubicar archivos». Si la interfaz tiene menos salidas, las pistas sin salida suenan por el master.</li>
+        <li><strong>Salidas:</strong> en Configuración, «Configurar salidas» te deja elegir la interfaz, probar cada salida y guardar un perfil (por ejemplo, Iglesia o Casa). Al conectar esa interfaz el perfil se activa solo.</li>
         <li><strong>Audio:</strong> elige dispositivo, frecuencia y búfer en Configuración. Si escuchas cortes, prueba aumentar el búfer.</li>
       </ul>
     </dialog>

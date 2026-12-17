@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('multitracks', {
   startupNotices: () => ipcRenderer.invoke('app:startup-notices'),
   loadSettings: () => ipcRenderer.invoke('settings:load'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
+  useProfile: (request) => ipcRenderer.invoke('profiles:use', request),
   listAudioDevices: (api) => ipcRenderer.invoke('audio:list-devices', api),
   audioCommand: (command) => ipcRenderer.invoke('audio:command', command),
   onAudioEvent: (callback) => {

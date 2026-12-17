@@ -8,6 +8,7 @@ const { promisify } = require('node:util');
 const { isGuideTrackName, findMissingTracks, relocateTracks } = require('./library-paths.cjs');
 const { pruneAudioCache } = require('./audio-cache.cjs');
 const { JsonStore, keepValid } = require('./json-store.cjs');
+const { validateProfile, validateProfiles, applyRoutes } = require('./output-profiles.cjs');
 
 const PLAYABLE_AUDIO_EXTENSIONS = new Set(['.wav', '.mp3', '.flac', '.ogg']);
 const AUDIO_EXTENSIONS = new Set([...PLAYABLE_AUDIO_EXTENSIONS, '.opus', '.m4a', '.aac', '.aiff', '.aif']);
@@ -30,7 +31,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   bufferFrames: 512,
   midiMappings: [],
   keyMappings: [],
-  pad: DEFAULT_PAD
+  pad: DEFAULT_PAD,
+  outputProfiles: [],
+  activeProfileId: ''
 });
 const LEARNABLE_ACTIONS = new Set([
   'play', 'stop', 'next', 'previous', 'restart', 'addMarker', 'regionStart', 'regionEnd', 'startCued', 'cancelCue',
@@ -346,6 +349,7 @@ function validateSettings(value) {
     keyCodes.add(`${mapping.code}:${mapping.ctrl}:${mapping.alt}:${mapping.shift}`);
   }
   validatePad(value.pad);
+  validateProfiles(value.outputProfiles, value.activeProfileId);
 }
 
 async function saveLibrary(nextLibrary) {
@@ -386,8 +390,13 @@ function migrateSettings(parsed) {
       ? parsed.bufferFrames : 512,
     midiMappings: [],
     keyMappings: [],
-    pad: migratePad(parsed.pad ?? padFromPads(parsed.pads))
+    pad: migratePad(parsed.pad ?? padFromPads(parsed.pads)),
+    outputProfiles: keepValid(parsed.outputProfiles, (profiles) => validateProfiles(profiles, '')),
+    activeProfileId: ''
   };
+  if (migrated.outputProfiles.some((profile) => profile.id === parsed.activeProfileId)) {
+    migrated.activeProfileId = parsed.activeProfileId;
+  }
   migrated.midiMappings = keepValid(parsed.midiMappings,
     (midiMappings) => validateSettings({ ...migrated, midiMappings }));
   migrated.keyMappings = keepValid(parsed.keyMappings,
@@ -605,9 +614,19 @@ function validateMetronome(value, fallback) {
   };
 }
 
+function activeProfile() {
+  return settings.outputProfiles.find((profile) => profile.id === settings.activeProfileId) ?? null;
+}
+
+// New songs start on the outputs of the active profile.
+function withActiveRoutes(songs) {
+  const profile = activeProfile();
+  return profile ? applyRoutes(songs, profile.routes) : songs;
+}
+
 async function sendAudioCommand(command) {
   if (!command || typeof command.action !== 'string') throw new Error('Comando de audio inválido.');
-  const allowedActions = new Set(['play', 'prepare', 'release', 'pause', 'resume', 'stop', 'seek', 'mix', 'loop', 'status', 'pad']);
+  const allowedActions = new Set(['play', 'prepare', 'release', 'pause', 'resume', 'stop', 'seek', 'mix', 'loop', 'status', 'pad', 'tone']);
   if (!allowedActions.has(command.action)) throw new Error('Comando de audio no permitido.');
   await ensureAudioEngine();
 
@@ -676,6 +695,13 @@ async function sendAudioCommand(command) {
         bufferFrames: settings.bufferFrames
       });
     }
+  } else if (command.action === 'tone') {
+    const deviceId = Number(command.deviceId);
+    if (!['asio', 'wasapi'].includes(command.api) || command.deviceId === '' || !Number.isInteger(deviceId) || deviceId < 0
+      || !Number.isInteger(command.output) || command.output < 0 || command.output > 63) {
+      throw new Error('La salida que quieres probar no es válida.');
+    }
+    payload = { action: 'tone', api: command.api, deviceId, output: command.output, sampleRate: 0, bufferFrames: settings.bufferFrames };
   } else if (command.action === 'release') {
     if (typeof command.songId !== 'string') throw new Error('La canción indicada no es válida.');
     payload.songId = command.songId;
@@ -750,8 +776,34 @@ ipcMain.handle('library:load', () => library);
 ipcMain.handle('settings:load', () => settings);
 ipcMain.handle('app:startup-notices', () => startupNotices);
 ipcMain.handle('settings:save', async (_event, nextSettings) => {
-  await saveSettings({ selectedAudioDeviceName: '', pad: DEFAULT_PAD, ...nextSettings });
+  await saveSettings({ selectedAudioDeviceName: '', pad: DEFAULT_PAD, outputProfiles: [], activeProfileId: '', ...nextSettings });
   return settings;
+});
+// Saves a profile, makes it the active one and routes the library with it. replaceAll moves
+// every track; otherwise only the ones that were following the previous profile.
+ipcMain.handle('profiles:use', async (_event, request) => {
+  const profile = validateProfile(request?.profile);
+  if (typeof request.deviceId !== 'string' || !/^\d+$/.test(request.deviceId)) throw new Error('El dispositivo no es válido.');
+  const previous = activeProfile();
+  const exists = settings.outputProfiles.some((item) => item.id === profile.id);
+  const sameDevice = settings.selectedAudioApi === profile.api && settings.selectedAudioDeviceName === profile.deviceName;
+  await saveLibrary({
+    ...library,
+    songs: applyRoutes(library.songs, profile.routes, request.replaceAll === true ? null : previous?.routes ?? null)
+  });
+  await saveSettings({
+    ...settings,
+    selectedAudioApi: profile.api,
+    selectedAudioDevice: request.deviceId,
+    selectedAudioDeviceName: profile.deviceName,
+    selectedSampleRate: sameDevice ? settings.selectedSampleRate : 0,
+    pad: { ...settings.pad, outputChannel: profile.routes.music },
+    outputProfiles: exists
+      ? settings.outputProfiles.map((item) => (item.id === profile.id ? profile : item))
+      : [...settings.outputProfiles, profile],
+    activeProfileId: profile.id
+  });
+  return { library, settings };
 });
 ipcMain.handle('library:missing-tracks', () => findMissingTracks(library));
 ipcMain.handle('library:relocate-missing', async (_event, songId) => {
@@ -841,8 +893,9 @@ ipcMain.handle('library:import', async (_event, metadata) => {
       pitchEnabled: !isGuideTrackName(file.name)
     }))
   };
-  await saveLibrary({ ...library, songs: [...library.songs, song] });
-  return song;
+  const [routedSong] = withActiveRoutes([song]);
+  await saveLibrary({ ...library, songs: [...library.songs, routedSong] });
+  return routedSong;
 });
 
 ipcMain.handle('library:create-click-song', async (_event, name) => {
@@ -864,8 +917,9 @@ ipcMain.handle('library:create-click-song', async (_event, name) => {
     metronome: { ...DEFAULT_METRONOME, enabled: true },
     tracks: []
   };
-  await saveLibrary({ ...library, songs: [...library.songs, song] });
-  return song;
+  const [routedSong] = withActiveRoutes([song]);
+  await saveLibrary({ ...library, songs: [...library.songs, routedSong] });
+  return routedSong;
 });
 
 ipcMain.handle('library:delete-song', async (_event, songId) => {
@@ -1055,6 +1109,8 @@ ipcMain.handle('setlist:import', async () => {
     songs: [...library.songs, ...importedSongs],
     setlists: [...library.setlists, importedSetlist]
   };
+  importedLibrary.songs = migrateLibrary(importedLibrary).songs;
+  importedLibrary.songs.splice(library.songs.length, Infinity, ...withActiveRoutes(importedLibrary.songs.slice(library.songs.length)));
   validateLibrary(migrateLibrary(importedLibrary));
   await saveLibrary(migrateLibrary(importedLibrary));
   return { setlistId: importedSetlist.id, name: importedSetlist.name, songCount: importedSongs.length };

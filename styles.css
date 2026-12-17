@@ -1210,3 +1210,20 @@ body.settings-active #player-view { display: none; }
 .pad-route { margin-top: 6px; }
 .pad-follow { display: flex; align-items: center; gap: 7px; margin-top: 6px; color: #99a39b; font-size: 10px; cursor: pointer; }
 .pad-follow input { accent-color: #9fc7e6; }
+
+.setup-dialog { width: min(640px, calc(100vw - 28px)); max-height: min(92vh, 760px); }
+.setup-dialog section { padding: 14px 0; border-top: 1px solid var(--line-soft); }
+.setup-dialog h3, .output-profiles h3 { margin: 0 0 10px; color: #e1e9df; font-size: 13px; }
+.setup-dialog input[type="text"] { min-height: 38px; padding: 0 11px; border: 1px solid #343c36; border-radius: 7px; color: var(--text); background: #111412; }
+.setup-test { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.setup-dialog > .button-primary { width: 100%; margin-top: 12px; }
+.setup-dialog .button-primary:disabled { opacity: .45; }
+.setup-dialog #setup-warning { border-left-color: #e0a84f; color: #f0cf95; }
+.output-profiles { margin: 14px 0 18px; }
+.output-profiles-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.output-profiles-heading .button { padding: 0 14px; }
+.output-profiles ul { display: grid; gap: 8px; padding: 0; margin: 10px 0 0; list-style: none; }
+.output-profiles li { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 8px; color: var(--muted); background: #121614; font-size: 11px; line-height: 1.6; }
+.output-profiles li span { flex: 1; }
+.output-profiles li strong { color: var(--text); }
+.output-profiles li button { border: 0; color: var(--accent); background: none; font-size: 11px; cursor: pointer; }

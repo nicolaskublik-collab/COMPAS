@@ -1,4 +1,11 @@
-# Compás 0.7.1 — estabilidad para uso en vivo
+# Compás 0.8.0 — asistente de salidas
+
+- **Configurar salidas** (en Configuración, y solo la primera vez que se abre): elige una interfaz ASIO o WASAPI conectada, prueba cada salida con tres pitidos y asigna música, click y guía a cualquiera de las salidas que tenga la interfaz.
+- **Perfiles** (por ejemplo, Iglesia y Casa): al conectar otra interfaz se activa su perfil y cambian las salidas de todas las canciones. Una salida elegida a mano en una pista se respeta al cambiar de perfil.
+- Con un perfil en uso, si su interfaz no está conectada la app lo avisa y no suena por los parlantes de la PC.
+- Las canciones nuevas o importadas usan las salidas del perfil activo.
+
+## Compás 0.7.1 — estabilidad para uso en vivo
 
 Parte de la 0.7.0 (versión corregida). No cambia el formato de la biblioteca.
 
