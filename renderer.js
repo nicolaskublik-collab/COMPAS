@@ -118,6 +118,11 @@ const elements = {
   padFollow: document.querySelector('#pad-follow')
 };
 
+const PAD_KEY_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+const PAD_ACTION_NAMES = {
+  ...Object.fromEntries(PAD_KEY_NAMES.map((name, key) => [`pad${key}`, `Pad en ${name}`])),
+  padsStop: 'Apagar el pad'
+};
 const DEFAULT_PAD = Object.freeze({
   key: 0, texture: 'warm', volume: 0.6, brightness: 0.5, fadeSeconds: 2, outputChannel: -1, followSong: false
 });
@@ -1030,7 +1035,8 @@ function renderMidiMappings() {
     previous: 'Canción anterior', restart: 'Reiniciar canción', addMarker: 'Agregar punto',
     regionStart: 'Marcar inicio de región', regionEnd: 'Marcar fin de región',
     startCued: 'Iniciar canción en espera', cancelCue: 'Cancelar canción en espera',
-    padToggle: 'Encender o apagar el pad'
+    padToggle: 'Encender o apagar el pad',
+    ...PAD_ACTION_NAMES
   };
   for (const mapping of state.settings.midiMappings) {
     const item = document.createElement('li');
@@ -1059,7 +1065,8 @@ function renderKeyboardMappings() {
     previous: 'Canción anterior', restart: 'Reiniciar canción', addMarker: 'Agregar punto',
     regionStart: 'Marcar inicio de región', regionEnd: 'Marcar fin de región',
     startCued: 'Iniciar canción en espera', cancelCue: 'Cancelar canción en espera',
-    padToggle: 'Encender o apagar el pad'
+    padToggle: 'Encender o apagar el pad',
+    ...PAD_ACTION_NAMES
   };
   for (const mapping of state.settings.keyMappings) {
     const item = document.createElement('li');
@@ -1201,6 +1208,10 @@ function executeMidiAction(action) {
     togglePad();
     return;
   }
+  if (Object.hasOwn(PAD_ACTION_NAMES, action)) {
+    playPadKey(action === 'padsStop' ? null : Number(action.slice(3)));
+    return;
+  }
   if (action === 'stop') {
     elements.stopButton.click();
     return;
@@ -1237,6 +1248,14 @@ function chooseSongByNumber(number) {
   else setStatus(`No hay una canción asignada al número ${number} en este setlist.`);
 }
 
+// Windows can give a pedal another id when it is plugged into a different USB port, so its
+// name is used when the saved id is not connected.
+function isMappedInput(mapping, input) {
+  if (mapping.inputId === input.id) return true;
+  return !state.midiAccess?.inputs.has(mapping.inputId)
+    && mapping.inputName === (input.name || input.manufacturer || input.id);
+}
+
 function handleMidiMessage(input, event) {
   const [statusByte, number, value] = event.data;
   const command = statusByte & 0xf0;
@@ -1270,7 +1289,7 @@ function handleMidiMessage(input, event) {
   }
 
   for (const mapping of state.settings.midiMappings) {
-    if (mapping.inputId !== input.id
+    if (!isMappedInput(mapping, input)
       || mapping.messageType !== messageType
       || mapping.channel !== channel
       || mapping.number !== messageNumber) continue;
@@ -1839,7 +1858,10 @@ async function saveLibraryNow() {
   if (!state.savePending) return;
   state.savePending = false;
   try {
-    state.library = await window.multitracks.saveLibrary(state.library);
+    const saved = await window.multitracks.saveLibrary(state.library);
+    // Something changed while the file was being written: keep it, its own save is coming.
+    if (state.savePending) return;
+    state.library = saved;
     renderSetlists();
   } catch (error) {
     setStatus(`No se pudo guardar la biblioteca: ${error.message}`);
@@ -2880,6 +2902,8 @@ window.multitracks.onAudioEvent((event) => {
     return;
   }
   if (event.event === 'engine-exit') {
+    // Play continues from the place where the audio was lost.
+    state.offset = state.isPlaying ? currentPosition() : state.offset;
     clearBackgroundSong();
     state.padEnabled = false;
     renderPad();
@@ -2894,6 +2918,7 @@ window.multitracks.onAudioEvent((event) => {
     renderCue();
     setTransportButton(false);
     setStatus(event.message);
+    refreshAsioDrivers();
     return;
   }
   if (event.event === 'error') {
@@ -2938,7 +2963,6 @@ window.multitracks.onAudioEvent((event) => {
 // --- Ambient pad -------------------------------------------------------------------------
 // The engine synthesizes the pad on its own route, independent of the song transport. The
 // pad always starts switched off; its key, texture and mix are kept in the settings.
-const PAD_KEY_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 const KEY_ROOTS = { C: 0, 'C#': 1, Db: 1, D: 2, 'D#': 3, Eb: 3, E: 4, F: 5, 'F#': 6, Gb: 6, G: 7, 'G#': 8, Ab: 8, A: 9, 'A#': 10, Bb: 10, B: 11 };
 
 function padSettings() {
@@ -3014,6 +3038,17 @@ function togglePad() {
     : 'Pad apagándose con un fundido.');
 }
 
+// One button per key: it starts the pad in that key, moves it there, or turns it off when it
+// is already sounding in that key.
+function playPadKey(key) {
+  if (key === null || (state.padEnabled && padSettings().key === key)) {
+    if (state.padEnabled) togglePad();
+    return;
+  }
+  updatePad({ key });
+  if (!state.padEnabled) togglePad();
+}
+
 function padKeyForSong(song) {
   const name = (song?.pitchTargetKey || song?.key || '').replace(/m$/, '');
   return KEY_ROOTS[name] ?? null;
@@ -3073,7 +3108,11 @@ window.multitracks.loadLibrary().then((library) => {
   renderKeyboardMappings();
   renderPad();
   renderPadOutputs();
+  // Pedals and controllers work from the start, without opening the settings.
+  if (state.settings.midiMappings.length > 0) enableMidi();
   return refreshAsioDrivers();
+}).then(() => window.multitracks.startupNotices()).then((notices) => {
+  if (notices.length > 0) setStatus(notices.join(' '));
 }).catch((error) => {
   setStatus(`No se pudieron cargar la biblioteca y la configuración: ${error.message}`);
 });

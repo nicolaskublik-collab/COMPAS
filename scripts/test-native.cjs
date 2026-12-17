@@ -17,6 +17,8 @@ const tests = [
   'song-swap',
   'loop-crossfade',
   'declick',
+  'watchdog',
+  'tempo-reference',
   'track-cache',
   'transposed-cache',
   'pad',

@@ -115,6 +115,8 @@ struct SongSwap {
   int clickBeats{4};
 };
 
+constexpr int kDeviceLostExitCode = 3;
+
 struct AudioEngine {
   std::shared_ptr<const TrackSet> tracks{std::make_shared<const TrackSet>()};
   std::vector<std::shared_ptr<const TrackSet>> retiredTrackSets;
@@ -139,6 +141,8 @@ struct AudioEngine {
   std::atomic<int> pendingTransport{kTransportNone};
   std::atomic<uint64_t> pendingSeek{0};
   std::atomic<float> rampGain{0.0F};
+  // Grows with every buffer: if it stops, the interface is gone or its driver hung.
+  std::atomic<uint64_t> callbackCount{0};
   unsigned int outputChannels{2};
   unsigned int sampleRate{kSampleRate};
   unsigned int bufferFrames{512};
@@ -511,16 +515,33 @@ struct SongTempo {
 
 // One ratio for the whole song: the median of the confident per-track estimates, folded into
 // the target's octave. Applying a separate ratio per track would make the stems drift apart.
+// 2 = click track, 1 = drums, 0 = the rest. The tempo read from a guitar or from a spoken guide
+// is often wrong, so it only counts when the song has no click and no drums.
+int tempoReliability(const std::string& name) {
+  std::string lower = name;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+    [](unsigned char letter) { return static_cast<char>(std::tolower(letter)); });
+  const auto has = [&lower](const char* word) { return lower.find(word) != std::string::npos; };
+  if (has("click") || has("claqueta") || has("metron") || has("metr\xC3\xB3n")) return 2;
+  if (has("drum") || has("bater") || has("perc") || has("loop")) return 1;
+  return 0;
+}
+
 SongTempo songTempoRatio(const TrackSet& tracks, double targetBpm, bool tempoSync) {
   SongTempo result;
   if (!tempoSync || !std::isfinite(targetBpm) || targetBpm < 30.0 || targetBpm > 300.0) return result;
   std::vector<double> estimates;
+  int best = 0;
   for (const auto& track : tracks) {
     if (!track || !std::isfinite(track->analyzedBpm) || track->analyzedBpm <= 0.0
         || track->tempoConfidence < kTempoMinConfidence) continue;
     double bpm = track->analyzedBpm;
     while (bpm > targetBpm * 1.41) bpm /= 2.0;
     while (bpm < targetBpm * 0.71) bpm *= 2.0;
+    const int reliability = tempoReliability(track->name);
+    if (reliability < best) continue;
+    if (reliability > best) estimates.clear();
+    best = reliability;
     estimates.push_back(bpm);
   }
   if (estimates.empty()) return result;
@@ -1362,6 +1383,7 @@ int audioCallback(void* outputBuffer, void*, unsigned int frames,
   auto* engine = static_cast<AudioEngine*>(userData);
   auto* output = static_cast<float*>(outputBuffer);
   const unsigned int channels = engine->outputChannels;
+  engine->callbackCount.fetch_add(1, std::memory_order_relaxed);
   std::fill(output, output + static_cast<size_t>(frames) * channels, 0.0F);
   applyPendingSwap(*engine);
   if (!engine->playing.load()) {
@@ -1847,6 +1869,65 @@ void applyTrackMix(const TrackSet& tracks, const json& values, unsigned int outp
   }
 }
 
+// Detects an interface that stopped asking for audio. Only time spent watching counts, so a
+// slow device opening or a suspended computer is never mistaken for a lost interface.
+class StreamWatchdog {
+ public:
+  bool stalled(bool streamOpen, uint64_t callbacks, std::chrono::steady_clock::time_point now) {
+    const auto elapsed = std::min<std::chrono::steady_clock::duration>(now - last_, std::chrono::milliseconds(50));
+    last_ = now;
+    if (!streamOpen || callbacks != callbacks_) {
+      callbacks_ = callbacks;
+      silent_ = {};
+      return false;
+    }
+    silent_ += elapsed;
+    return silent_ >= std::chrono::seconds(3);
+  }
+
+ private:
+  std::chrono::steady_clock::time_point last_{std::chrono::steady_clock::now()};
+  std::chrono::steady_clock::duration silent_{};
+  uint64_t callbacks_{0};
+};
+
+json testTempoReference() {
+  // A click at the song's tempo decides: wrong readings of other tracks never change the speed.
+  TrackSet tracks;
+  const auto add = [&tracks](const char* name, double bpm) {
+    auto track = std::make_shared<AudioTrack>();
+    track->name = name;
+    track->analyzedBpm = bpm;
+    track->tempoConfidence = 1.0;
+    tracks.push_back(std::move(track));
+  };
+  add("Guide", 176.0);
+  add("GT 1", 98.0);
+  add("Bass", 92.0);
+  const double withoutReference = songTempoRatio(tracks, 150.0, true).ratio;
+  add("Drums", 140.0);
+  const double withDrums = songTempoRatio(tracks, 150.0, true).ratio;
+  add("Click", 150.0);
+  const double withClick = songTempoRatio(tracks, 150.0, true).ratio;
+  return {{"passed", withoutReference != 1.0 && std::abs(withDrums - 140.0 / 150.0) < 0.001 && withClick == 1.0},
+    {"withoutReference", withoutReference}, {"withDrums", withDrums}, {"withClick", withClick}};
+}
+
+json testWatchdog() {
+  using namespace std::chrono;
+  StreamWatchdog watchdog;
+  auto now = steady_clock::now();
+  bool falseAlarm = false;
+  uint64_t callbacks = 0;
+  for (int step = 0; step < 2000; ++step) falseAlarm |= watchdog.stalled(true, ++callbacks, now += milliseconds(5));
+  falseAlarm |= watchdog.stalled(true, callbacks, now += minutes(10));
+  for (int step = 0; step < 2000; ++step) falseAlarm |= watchdog.stalled(false, callbacks, now += milliseconds(5));
+  int steps = 0;
+  while (steps < 2000 && !watchdog.stalled(true, callbacks, now += milliseconds(5))) ++steps;
+  return {{"passed", !falseAlarm && steps >= 590 && steps <= 610}, {"falseAlarm", falseAlarm},
+    {"detectedAfterMs", steps * 5}};
+}
+
 class EngineSession {
  public:
   ~EngineSession() {
@@ -1874,6 +1955,11 @@ class EngineSession {
   }
 
   void poll() {
+    if (watchdog_.stalled(engine_.audio && engine_.audio->isStreamRunning(), engine_.callbackCount.load(),
+                          std::chrono::steady_clock::now())) {
+      // Closing a dead driver can hang forever; the app starts a clean engine on the next Play.
+      std::_Exit(kDeviceLostExitCode);
+    }
     LoadResult result;
     while (loader_.take(result)) onLoadResult(std::move(result));
     if (engine_.finished.exchange(false)) {
@@ -2292,6 +2378,7 @@ class EngineSession {
   std::shared_ptr<PreparedSong> prepared_;
   std::optional<PendingLoad> pending_;
   std::shared_ptr<SongSwap> lastSwap_;
+  StreamWatchdog watchdog_;
   Loader loader_;
 };
 
@@ -2364,6 +2451,8 @@ int main(int argc, char** argv) {
     {"--test-song-swap", testSongSwap},
     {"--test-loop-crossfade", testLoopCrossfade},
     {"--test-declick", testDeclick},
+    {"--test-watchdog", testWatchdog},
+    {"--test-tempo-reference", testTempoReference},
     {"--test-track-cache", testTrackCache},
     {"--test-transposed-cache", testTransposedCache},
     {"--test-pad", testPad},

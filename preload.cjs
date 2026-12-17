@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('multitracks', {
   exportSetlist: (setlistId) => ipcRenderer.invoke('setlist:export', setlistId),
   importSetlist: () => ipcRenderer.invoke('setlist:import'),
   readTrack: (filePath) => ipcRenderer.invoke('track:read', filePath),
+  startupNotices: () => ipcRenderer.invoke('app:startup-notices'),
   loadSettings: () => ipcRenderer.invoke('settings:load'),
   saveSettings: (settings) => ipcRenderer.invoke('settings:save', settings),
   listAudioDevices: (api) => ipcRenderer.invoke('audio:list-devices', api),

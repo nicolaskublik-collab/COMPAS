@@ -1,6 +1,6 @@
 {
   "name": "multitracks-live",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "private": true,
   "license": "GPL-3.0-only",
   "description": "Reproductor multitrack local para uso en vivo",
@@ -8,7 +8,7 @@
   "scripts": {
     "build:native": "node scripts/build-native.cjs",
     "start": "npm run build:native && electron .",
-    "check": "node --check main.cjs && node --check preload.cjs && node --check renderer.js && node --check waveform-worker.js && node --check library-paths.cjs && node --check audio-cache.cjs && node --check scripts/build-native.cjs && node --check scripts/test-native.cjs && npm run build:native",
+    "check": "node --check main.cjs && node --check preload.cjs && node --check renderer.js && node --check waveform-worker.js && node --check library-paths.cjs && node --check audio-cache.cjs && node --check json-store.cjs && node --check scripts/build-native.cjs && node --check scripts/test-native.cjs && npm run build:native",
     "test:native": "node scripts/test-native.cjs",
     "test:js": "node --test tests/*.test.cjs",
     "dist:win": "npm run build:native && electron-builder --win nsis --x64 --publish never"
@@ -28,6 +28,7 @@
       "main.cjs",
       "library-paths.cjs",
       "audio-cache.cjs",
+      "json-store.cjs",
       "preload.cjs",
       "renderer.js",
       "waveform-worker.js",

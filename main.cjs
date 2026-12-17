@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker } = require('electron');
 const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -7,6 +7,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { promisify } = require('node:util');
 const { isGuideTrackName, findMissingTracks, relocateTracks } = require('./library-paths.cjs');
 const { pruneAudioCache } = require('./audio-cache.cjs');
+const { JsonStore, keepValid } = require('./json-store.cjs');
 
 const PLAYABLE_AUDIO_EXTENSIONS = new Set(['.wav', '.mp3', '.flac', '.ogg']);
 const AUDIO_EXTENSIONS = new Set([...PLAYABLE_AUDIO_EXTENSIONS, '.opus', '.m4a', '.aac', '.aiff', '.aif']);
@@ -33,8 +34,10 @@ const DEFAULT_SETTINGS = Object.freeze({
 });
 const LEARNABLE_ACTIONS = new Set([
   'play', 'stop', 'next', 'previous', 'restart', 'addMarker', 'regionStart', 'regionEnd', 'startCued', 'cancelCue',
-  'padToggle'
+  'padToggle', 'padsStop', ...Array.from({ length: 12 }, (_, key) => `pad${key}`)
 ]);
+// Exit code of the engine when the audio interface stops answering.
+const DEVICE_LOST_EXIT_CODE = 3;
 const execFileAsync = promisify(execFile);
 let window;
 let libraryPath;
@@ -46,6 +49,11 @@ let audioEngineProcess = null;
 let audioEngineReadyPromise = null;
 let resolveAudioEngineReady = null;
 let rejectAudioEngineReady = null;
+let libraryStore;
+let settingsStore;
+let audioActive = false;
+let powerBlockerId = null;
+const startupNotices = [];
 
 function isAudioPath(filePath) {
   return typeof filePath === 'string' && path.isAbsolute(filePath) && AUDIO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
@@ -281,6 +289,17 @@ function migratePad(value) {
   }
 }
 
+// Version 0.6.1 kept its pad settings under another name and scale.
+function padFromPads(pads) {
+  if (!pads || typeof pads !== 'object') return undefined;
+  return {
+    volume: pads.volume ?? DEFAULT_PAD.volume,
+    outputChannel: pads.outputChannel ?? DEFAULT_PAD.outputChannel,
+    fadeSeconds: Math.min(3, Math.max(1, Number(pads.fadeSeconds) || DEFAULT_PAD.fadeSeconds)),
+    followSong: pads.followSong === true
+  };
+}
+
 function validateSettings(value) {
   if (!value
     || !['asio', 'wasapi'].includes(value.selectedAudioApi)
@@ -331,55 +350,59 @@ function validateSettings(value) {
 
 async function saveLibrary(nextLibrary) {
   validateLibrary(nextLibrary);
-  const temporaryPath = `${libraryPath}.tmp`;
-  await fs.writeFile(temporaryPath, JSON.stringify(nextLibrary, null, 2), 'utf8');
-  await fs.rename(temporaryPath, libraryPath);
+  await libraryStore.save(nextLibrary);
   library = nextLibrary;
   allowedTrackPaths = new Set(library.songs.flatMap((song) => song.tracks.map((track) => track.path)));
 }
 
 async function saveSettings(nextSettings) {
   validateSettings(nextSettings);
-  const temporaryPath = `${settingsPath}.tmp`;
-  await fs.writeFile(temporaryPath, JSON.stringify(nextSettings, null, 2), 'utf8');
-  await fs.rename(temporaryPath, settingsPath);
+  await settingsStore.save(nextSettings);
   settings = nextSettings;
 }
 
 async function loadLibrary() {
-  try {
-    const contents = await fs.readFile(libraryPath, 'utf8');
-    const parsed = JSON.parse(contents);
-    await saveLibrary(await repairMissingTrackPaths(migrateLibrary(parsed)));
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw new Error(`No se pudo cargar la biblioteca: ${error.message}`);
-    await saveLibrary(library);
-  }
+  libraryStore = new JsonStore(libraryPath);
+  const { value, source } = await libraryStore.load(async (parsed) => {
+    const migrated = await repairMissingTrackPaths(migrateLibrary(parsed));
+    validateLibrary(migrated);
+    return migrated;
+  });
+  if (source === 'backup') startupNotices.push('La biblioteca estaba dañada y se recuperó de la última copia buena.');
+  if (source === 'reset') startupNotices.push('La biblioteca estaba dañada y no había copia. El archivo original se conservó.');
+  await saveLibrary(value ?? library);
+}
+
+function migrateSettings(parsed) {
+  if (!parsed || typeof parsed !== 'object') throw new Error('La configuración tiene un formato inválido.');
+  const migrated = {
+    selectedAudioApi: ['asio', 'wasapi'].includes(parsed.selectedAudioApi) ? parsed.selectedAudioApi : 'asio',
+    selectedAudioDevice: typeof parsed.selectedAudioDevice === 'string' ? parsed.selectedAudioDevice : '',
+    selectedAudioDeviceName: typeof parsed.selectedAudioDeviceName === 'string'
+      ? parsed.selectedAudioDeviceName.slice(0, 300) : '',
+    selectedSampleRate: [0, 44100, 48000, 88200, 96000].includes(parsed.selectedSampleRate)
+      ? parsed.selectedSampleRate : 0,
+    bufferFrames: [64, 128, 256, 512, 1024, 2048].includes(parsed.bufferFrames)
+      ? parsed.bufferFrames : 512,
+    midiMappings: [],
+    keyMappings: [],
+    pad: migratePad(parsed.pad ?? padFromPads(parsed.pads))
+  };
+  migrated.midiMappings = keepValid(parsed.midiMappings,
+    (midiMappings) => validateSettings({ ...migrated, midiMappings }));
+  migrated.keyMappings = keepValid(parsed.keyMappings,
+    (keyMappings) => validateSettings({ ...migrated, keyMappings }));
+  validateSettings(migrated);
+  return migrated;
 }
 
 async function loadSettings() {
-  try {
-    const contents = await fs.readFile(settingsPath, 'utf8');
-    const parsed = JSON.parse(contents);
-    const migrated = {
-      selectedAudioApi: parsed.selectedAudioApi ?? 'asio',
-      selectedAudioDevice: parsed.selectedAudioDevice ?? '',
-      selectedAudioDeviceName: typeof parsed.selectedAudioDeviceName === 'string'
-        ? parsed.selectedAudioDeviceName.slice(0, 300) : '',
-      selectedSampleRate: [0, 44100, 48000, 88200, 96000].includes(parsed.selectedSampleRate)
-        ? parsed.selectedSampleRate : 0,
-      bufferFrames: [64, 128, 256, 512, 1024, 2048].includes(parsed.bufferFrames)
-        ? parsed.bufferFrames : 512,
-      midiMappings: parsed.midiMappings ?? [],
-      keyMappings: Array.isArray(parsed.keyMappings) ? parsed.keyMappings : [],
-      pad: migratePad(parsed.pad)
-    };
-    validateSettings(migrated);
-    settings = migrated;
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw new Error(`No se pudo cargar la configuración: ${error.message}`);
-    await saveSettings({ ...DEFAULT_SETTINGS, midiMappings: [] });
-  }
+  settingsStore = new JsonStore(settingsPath);
+  const { value, source } = await settingsStore.load(migrateSettings);
+  if (source === 'backup') startupNotices.push('La configuración estaba dañada y se recuperó de la última copia buena.');
+  if (source === 'reset') startupNotices.push('La configuración estaba dañada: revisa la interfaz de audio y los atajos.');
+  if (source === 'file') settings = value;
+  else await saveSettings(value ?? { ...DEFAULT_SETTINGS, midiMappings: [] });
 }
 
 function getAudioEnginePath() {
@@ -400,13 +423,27 @@ async function listAudioDevices(api) {
 
 function stopAudioEngineProcess() {
   if (audioEngineProcess && !audioEngineProcess.killed) {
-    audioEngineProcess.stdin.end('{"action":"shutdown"}\n');
-    audioEngineProcess.kill();
+    // Let the engine close the ASIO driver properly; force it only if it does not answer.
+    const child = audioEngineProcess;
+    child.stdin.end('{"action":"shutdown"}\n');
+    setTimeout(() => { if (child.exitCode === null) child.kill(); }, 1500).unref();
   }
+  setAudioActive(false);
   audioEngineProcess = null;
   audioEngineReadyPromise = null;
   resolveAudioEngineReady = null;
   rejectAudioEngineReady = null;
+}
+
+// While a song plays, the computer does not sleep and the screen stays on.
+function setAudioActive(active) {
+  audioActive = active;
+  if (active && powerBlockerId === null) {
+    powerBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+  } else if (!active && powerBlockerId !== null) {
+    powerSaveBlocker.stop(powerBlockerId);
+    powerBlockerId = null;
+  }
 }
 
 function audioCacheDirectory() {
@@ -435,6 +472,14 @@ function ensureAudioEngine() {
     resolveAudioEngineReady = resolve;
     rejectAudioEngineReady = reject;
   });
+  audioEngineReadyPromise.catch(() => {});
+  const rejectReady = rejectAudioEngineReady;
+  const readyTimer = setTimeout(() => {
+    rejectReady(new Error('El motor de audio no respondió al iniciar.'));
+    child.kill();
+  }, 10000);
+  // Writing to an engine that just died must not take the whole app down.
+  child.stdin.on('error', () => {});
   let stderr = '';
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-8192); });
@@ -442,7 +487,13 @@ function ensureAudioEngine() {
   lines.on('line', (line) => {
     try {
       const event = JSON.parse(line);
-      if (event.event === 'ready') resolveAudioEngineReady?.();
+      if (event.event === 'playing' || event.event === 'resumed') setAudioActive(true);
+      else if (['paused', 'stopped', 'ended'].includes(event.event)) setAudioActive(false);
+      else if (event.event === 'status') setAudioActive(event.playing === true);
+      if (event.event === 'ready') {
+        clearTimeout(readyTimer);
+        resolveAudioEngineReady?.();
+      }
       else if (window && !window.isDestroyed()) window.webContents.send('audio:event', event);
       if (event.event === 'playing' || event.event === 'prepared') scheduleCachePrune();
     } catch (error) {
@@ -455,16 +506,26 @@ function ensureAudioEngine() {
     }
   });
   child.once('error', (error) => {
-    rejectAudioEngineReady?.(error);
+    clearTimeout(readyTimer);
+    rejectReady(error);
+    if (audioEngineProcess === child) {
+      audioEngineProcess = null;
+      audioEngineReadyPromise = null;
+    }
     if (window && !window.isDestroyed()) {
       window.webContents.send('audio:event', { event: 'error', message: `No se pudo iniciar el motor de audio: ${error.message}` });
     }
   });
   child.once('exit', (code) => {
+    clearTimeout(readyTimer);
+    rejectReady(new Error('El motor de audio se cerró antes de iniciar.'));
     if (audioEngineProcess !== child) return;
     audioEngineProcess = null;
     audioEngineReadyPromise = null;
-    const message = code === 0 ? 'El motor de audio se cerró.' : `El motor de audio finalizó (${stderr.trim() || `código ${code}`}).`;
+    setAudioActive(false);
+    const message = code === DEVICE_LOST_EXIT_CODE
+      ? 'La interfaz de audio dejó de responder. Revisa el cable USB y pulsa Reproducir para seguir.'
+      : code === 0 ? 'El motor de audio se cerró.' : `El motor de audio finalizó (${stderr.trim() || `código ${code}`}).`;
     if (window && !window.isDestroyed()) window.webContents.send('audio:event', { event: 'engine-exit', message });
   });
   return audioEngineReadyPromise;
@@ -665,12 +726,29 @@ function createWindow() {
     }
   });
 
+  // Closing the window by accident must not stop the music in the middle of a service.
+  window.on('close', (event) => {
+    if (!audioActive) return;
+    const choice = dialog.showMessageBoxSync(window, {
+      type: 'warning',
+      buttons: ['Seguir tocando', 'Cerrar igual'],
+      defaultId: 0,
+      cancelId: 0,
+      message: 'Hay una canción sonando',
+      detail: 'Si cierras Compás, el audio se corta.'
+    });
+    if (choice === 0) event.preventDefault();
+  });
+  window.webContents.on('render-process-gone', () => {
+    if (!window.isDestroyed()) window.reload();
+  });
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.loadFile(path.join(__dirname, 'index.html'));
 }
 
 ipcMain.handle('library:load', () => library);
 ipcMain.handle('settings:load', () => settings);
+ipcMain.handle('app:startup-notices', () => startupNotices);
 ipcMain.handle('settings:save', async (_event, nextSettings) => {
   await saveSettings({ selectedAudioDeviceName: '', pad: DEFAULT_PAD, ...nextSettings });
   return settings;
@@ -1001,7 +1079,16 @@ ipcMain.handle('track:read', async (_event, filePath) => {
   return new Uint8Array(await fs.readFile(filePath));
 });
 
-app.whenReady().then(async () => {
+// Two copies of the app would fight for the audio interface and for the library file.
+const isFirstInstance = app.requestSingleInstanceLock();
+if (!isFirstInstance) app.quit();
+app.on('second-instance', () => {
+  if (!window || window.isDestroyed()) return;
+  if (window.isMinimized()) window.restore();
+  window.focus();
+});
+
+if (isFirstInstance) app.whenReady().then(async () => {
   libraryPath = path.join(app.getPath('userData'), LIBRARY_FILE);
   settingsPath = path.join(app.getPath('userData'), SETTINGS_FILE);
   await loadLibrary();
