@@ -30,9 +30,12 @@ function findCMake() {
 
 const cmake = findCMake();
 const projectDirectory = path.resolve(__dirname, '..');
+// Both systems leave the engine in native/build/Release.
+const configure = process.platform === 'win32'
+  ? ['-G', 'Visual Studio 17 2022', '-A', 'x64', '-DRTAUDIO_API_ASIO=ON', '-DRTAUDIO_API_WASAPI=ON']
+  : ['-DCMAKE_BUILD_TYPE=Release', `-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${path.join(projectDirectory, 'native', 'build', 'Release')}`];
 const commands = [
-  ['-S', 'native', '-B', 'native/build', '-G', 'Visual Studio 17 2022', '-A', 'x64',
-    '-DRTAUDIO_API_ASIO=ON', '-DRTAUDIO_API_WASAPI=ON', '-DRTAUDIO_BUILD_TESTING=OFF'],
+  ['-S', 'native', '-B', 'native/build', ...configure, '-DRTAUDIO_BUILD_TESTING=OFF'],
   ['--build', 'native/build', '--config', 'Release', '--target', 'compas-audio']
 ];
 

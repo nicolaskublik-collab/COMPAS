@@ -2,7 +2,8 @@
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const engine = path.resolve(__dirname, '..', 'native', 'build', 'Release', 'compas-audio.exe');
+const engine = path.resolve(__dirname, '..', 'native', 'build', 'Release',
+  process.platform === 'win32' ? 'compas-audio.exe' : 'compas-audio');
 const tests = [
   'pitch',
   'pitch-alignment',

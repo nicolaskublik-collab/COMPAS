@@ -80,3 +80,16 @@ test('missing tracks are listed without touching existing files', async () => {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('tracks from a Windows library are found on any system, accents included', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'compas-mac-'));
+  try {
+    const folder = path.join(root, 'Tomalo');
+    await fs.mkdir(folder);
+    await fs.writeFile(path.join(folder, 'Guía.wav'.normalize('NFD')), '');
+    const { updates } = await relocateTracks([{ songId: 's', trackId: 't', path: 'C:\\Users\\a\\Tomalo\\Guía.wav' }], root);
+    assert.equal(updates.get('s:t').normalize('NFC').endsWith('Guía.wav'), true);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

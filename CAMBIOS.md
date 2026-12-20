@@ -1,4 +1,10 @@
-# Compás 0.8.0 — asistente de salidas
+# Compás 0.9.0 — versión para Mac
+
+- Versión para Mac con procesador Intel (macOS 13 Ventura o posterior), con Core Audio. Mismo código que la de Windows.
+- Los setlists `.compas` y la biblioteca pasan de Windows a Mac y al revés: las carpetas y los acentos se reconocen en los dos sistemas.
+- Una interfaz desconectada también se detecta cuando el sistema cierra el audio por su cuenta.
+
+## Compás 0.8.0 — asistente de salidas
 
 - **Configurar salidas** (en Configuración, y solo la primera vez que se abre): elige una interfaz ASIO o WASAPI conectada, prueba cada salida con tres pitidos y asigna música, click y guía a cualquiera de las salidas que tenga la interfaz.
 - **Perfiles** (por ejemplo, Iglesia y Casa): al conectar otra interfaz se activa su perfil y cambian las salidas de todas las canciones. Una salida elegida a mano en una pista se respeta al cambiar de perfil.

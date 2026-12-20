@@ -154,7 +154,7 @@ const state = {
   duration: 0,
   timer: null,
   saveTimer: null,
-  settings: { selectedAudioApi: 'asio', selectedAudioDevice: '', selectedAudioDeviceName: '', selectedSampleRate: 0, bufferFrames: 512, midiMappings: [], keyMappings: [], pad: { ...DEFAULT_PAD }, outputProfiles: [], activeProfileId: '' },
+  settings: { selectedAudioApi: window.multitracks.platform === 'darwin' ? 'core' : 'asio', selectedAudioDevice: '', selectedAudioDeviceName: '', selectedSampleRate: 0, bufferFrames: 512, midiMappings: [], keyMappings: [], pad: { ...DEFAULT_PAD }, outputProfiles: [], activeProfileId: '' },
   padEnabled: false,
   padSaveTimer: null,
   audioDevices: [],
@@ -3130,6 +3130,13 @@ elements.padFollow.addEventListener('change', () => {
 // right profile is chosen again by itself when its interface is connected.
 const setup = { devices: [], profileId: null };
 
+if (window.multitracks.platform === 'darwin') {
+  for (const select of [elements.audioApiSelect, elements.setupApi]) select.replaceChildren(new Option('Core Audio', 'core'));
+  document.querySelector('#audio-settings-heading').textContent = 'Audio';
+  document.querySelector('#audio-settings-description').textContent = 'Selecciona la interfaz y asigna cada pista al master estéreo, a una salida mono o a un par estéreo.';
+  document.querySelector('.session-audio-note').textContent = 'Core Audio disponible. Configura MIDI Learn en Ajustes.';
+}
+
 function activeOutputProfile() {
   return state.settings.outputProfiles.find((profile) => profile.id === state.settings.activeProfileId) ?? null;
 }
@@ -3229,7 +3236,7 @@ async function loadSetupDevices(profile = null) {
   elements.setupStatus.textContent = setup.devices.length === 0
     ? api === 'asio'
       ? 'No hay interfaces ASIO conectadas. Conecta la interfaz e instala su driver, o elige WASAPI.'
-      : 'No hay salidas de audio disponibles.'
+      : 'No hay salidas de audio disponibles. Conecta la interfaz y pulsa Buscar.'
     : profile && !match ? `La interfaz de «${profile.name}» no está conectada.` : '';
 }
 

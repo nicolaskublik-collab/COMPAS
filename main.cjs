@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, powerSaveBlocker } = require('electron');
 const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -23,8 +23,11 @@ const DEFAULT_METRONOME = Object.freeze({ enabled: false, bpm: 120, beats: 4, vo
 const DEFAULT_PAD = Object.freeze({
   key: 0, texture: 'warm', volume: 0.6, brightness: 0.5, fadeSeconds: 2, outputChannel: -1, followSong: false
 });
+// Core Audio is the only audio system on a Mac.
+const AUDIO_APIS = process.platform === 'darwin' ? ['core'] : ['asio', 'wasapi'];
+const ENGINE_FILE = process.platform === 'win32' ? 'compas-audio.exe' : 'compas-audio';
 const DEFAULT_SETTINGS = Object.freeze({
-  selectedAudioApi: 'asio',
+  selectedAudioApi: AUDIO_APIS[0],
   selectedAudioDevice: '',
   selectedAudioDeviceName: '',
   selectedSampleRate: 0,
@@ -59,7 +62,7 @@ let powerBlockerId = null;
 const startupNotices = [];
 
 function isAudioPath(filePath) {
-  return typeof filePath === 'string' && path.isAbsolute(filePath) && AUDIO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+  return typeof filePath === 'string' && (path.win32.isAbsolute(filePath) || path.posix.isAbsolute(filePath)) && AUDIO_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
 function validateLibrary(value) {
@@ -305,7 +308,7 @@ function padFromPads(pads) {
 
 function validateSettings(value) {
   if (!value
-    || !['asio', 'wasapi'].includes(value.selectedAudioApi)
+    || !AUDIO_APIS.includes(value.selectedAudioApi)
     || typeof value.selectedAudioDevice !== 'string'
     || typeof value.selectedAudioDeviceName !== 'string'
     || value.selectedAudioDeviceName.length > 300
@@ -380,7 +383,7 @@ async function loadLibrary() {
 function migrateSettings(parsed) {
   if (!parsed || typeof parsed !== 'object') throw new Error('La configuración tiene un formato inválido.');
   const migrated = {
-    selectedAudioApi: ['asio', 'wasapi'].includes(parsed.selectedAudioApi) ? parsed.selectedAudioApi : 'asio',
+    selectedAudioApi: AUDIO_APIS.includes(parsed.selectedAudioApi) ? parsed.selectedAudioApi : AUDIO_APIS[0],
     selectedAudioDevice: typeof parsed.selectedAudioDevice === 'string' ? parsed.selectedAudioDevice : '',
     selectedAudioDeviceName: typeof parsed.selectedAudioDeviceName === 'string'
       ? parsed.selectedAudioDeviceName.slice(0, 300) : '',
@@ -415,12 +418,12 @@ async function loadSettings() {
 }
 
 function getAudioEnginePath() {
-  if (app.isPackaged) return path.join(process.resourcesPath, 'native', 'compas-audio.exe');
-  return path.join(__dirname, 'native', 'build', 'Release', 'compas-audio.exe');
+  if (app.isPackaged) return path.join(process.resourcesPath, 'native', ENGINE_FILE);
+  return path.join(__dirname, 'native', 'build', 'Release', ENGINE_FILE);
 }
 
 async function listAudioDevices(api) {
-  if (!['asio', 'wasapi'].includes(api)) throw new Error('API de audio no reconocida.');
+  if (!AUDIO_APIS.includes(api)) throw new Error('API de audio no reconocida.');
   const { stdout } = await execFileAsync(getAudioEnginePath(), ['--list-devices', api], {
     windowsHide: true,
     maxBuffer: 1024 * 1024
@@ -697,7 +700,7 @@ async function sendAudioCommand(command) {
     }
   } else if (command.action === 'tone') {
     const deviceId = Number(command.deviceId);
-    if (!['asio', 'wasapi'].includes(command.api) || command.deviceId === '' || !Number.isInteger(deviceId) || deviceId < 0
+    if (!AUDIO_APIS.includes(command.api) || command.deviceId === '' || !Number.isInteger(deviceId) || deviceId < 0
       || !Number.isInteger(command.output) || command.output < 0 || command.output > 63) {
       throw new Error('La salida que quieres probar no es válida.');
     }
@@ -970,7 +973,7 @@ ipcMain.handle('setlist:export', async (_event, setlistId) => {
         } catch (error) {
           throw new Error(`No se puede exportar «${track.name}»: ${error.message}`);
         }
-        exportedTracks.push({ ...track, relativePath });
+        exportedTracks.push({ ...track, relativePath: relativePath.split(path.sep).join('/') });
       } else {
         exportedTracks.push({ ...track, relativePath: '' });
       }
@@ -1031,8 +1034,8 @@ ipcMain.handle('setlist:import', async () => {
     const missingTracks = [];
     for (const track of trackEntries) {
       if (!track || typeof track.id !== 'string' || typeof track.relativePath !== 'string'
-        || !track.relativePath || path.isAbsolute(track.relativePath)
-        || path.normalize(track.relativePath).split(path.sep).some((part) => part === '..')
+        || !track.relativePath || path.win32.isAbsolute(track.relativePath)
+        || track.relativePath.split(/[\\/]+/).some((part) => part === '..')
         || !PLAYABLE_AUDIO_EXTENSIONS.has(path.extname(track.relativePath).toLowerCase())) {
         throw new Error('El archivo del setlist contiene una ruta de pista inválida.');
       }
@@ -1060,7 +1063,7 @@ ipcMain.handle('setlist:import', async () => {
       const missing = [];
 
       for (const track of missingTracks) {
-        const candidate = path.resolve(rootDirectory, track.relativePath);
+        const candidate = path.resolve(rootDirectory, ...track.relativePath.split(/[\\/]+/));
         const relative = path.relative(rootDirectory, candidate);
         if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
           throw new Error('El archivo del setlist intenta acceder fuera de la carpeta de pistas.');
@@ -1149,6 +1152,11 @@ if (isFirstInstance) app.whenReady().then(async () => {
   settingsPath = path.join(app.getPath('userData'), SETTINGS_FILE);
   await loadLibrary();
   await loadSettings();
+  if (process.platform === 'darwin') {
+    // Without Reload or Close in the menu, no shortcut can interrupt a song.
+    Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'appMenu' }, { role: 'editMenu' },
+      { label: 'Ventana', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { role: 'togglefullscreen' }] }]));
+  }
   createWindow();
   scheduleCachePrune(20000);
   app.on('activate', () => {
@@ -1159,8 +1167,7 @@ if (isFirstInstance) app.whenReady().then(async () => {
   app.quit();
 });
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
-});
+// Also on a Mac: without its window the app would keep the audio interface busy.
+app.on('window-all-closed', () => app.quit());
 
 app.on('before-quit', stopAudioEngineProcess);

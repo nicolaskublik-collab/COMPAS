@@ -61,7 +61,7 @@ async function indexAudioFiles(rootDirectory, wantedNames, { maxDepth = 8, maxEn
           queue.push({ directory: fullPath, depth: depth + 1 });
         }
       } else if (entry.isFile()) {
-        const key = entry.name.toLowerCase();
+        const key = comparable(entry.name);
         if (!wantedNames.has(key)) continue;
         if (!found.has(key)) found.set(key, []);
         found.get(key).push(fullPath);
@@ -71,8 +71,22 @@ async function indexAudioFiles(rootDirectory, wantedNames, { maxDepth = 8, maxEn
   return found;
 }
 
+// Libraries travel between Windows and Mac: either slash separates folders, and accents
+// compare equal however each system stores them.
+function comparable(name) {
+  return name.normalize('NFC').toLowerCase();
+}
+
 function pathSegments(filePath) {
-  return filePath.split(/[\\/]+/).filter(Boolean).map((segment) => segment.toLowerCase()).reverse();
+  return filePath.split(/[\\/]+/).filter(Boolean).map(comparable).reverse();
+}
+
+function baseKey(filePath) {
+  return pathSegments(filePath)[0] ?? '';
+}
+
+function directoryKey(filePath) {
+  return pathSegments(filePath).slice(1).reverse().join('/');
 }
 
 // How many trailing path segments (file name, folder, parent folder…) two paths share.
@@ -87,15 +101,15 @@ function trailingMatch(originalPath, candidatePath) {
 // Finds the new location of each missing track inside rootDirectory, matching by file name and
 // then by the closest folder structure. Tracks that were in the same folder are kept together.
 async function relocateTracks(missingTracks, rootDirectory) {
-  const wantedNames = new Set(missingTracks.map((track) => path.basename(track.path).toLowerCase()));
+  const wantedNames = new Set(missingTracks.map((track) => baseKey(track.path)));
   const index = await indexAudioFiles(rootDirectory, wantedNames);
   const updates = new Map();
   const ambiguous = [];
   const chosenDirectories = new Map();
-  const groupKey = (track) => `${track.songId}\u0000${path.dirname(track.path).toLowerCase()}`;
+  const groupKey = (track) => `${track.songId}\u0000${directoryKey(track.path)}`;
 
   for (const track of missingTracks) {
-    const candidates = index.get(path.basename(track.path).toLowerCase()) ?? [];
+    const candidates = index.get(baseKey(track.path)) ?? [];
     if (candidates.length === 0) continue;
     const scored = candidates
       .map((candidate) => ({ candidate, score: trailingMatch(track.path, candidate) }))
@@ -105,12 +119,12 @@ async function relocateTracks(missingTracks, rootDirectory) {
       continue;
     }
     updates.set(`${track.songId}:${track.trackId}`, scored[0].candidate);
-    chosenDirectories.set(groupKey(track), path.dirname(scored[0].candidate).toLowerCase());
+    chosenDirectories.set(groupKey(track), directoryKey(scored[0].candidate));
   }
 
   for (const { track, candidates } of ambiguous) {
     const directory = chosenDirectories.get(groupKey(track));
-    const match = directory && candidates.find((candidate) => path.dirname(candidate).toLowerCase() === directory);
+    const match = directory && candidates.find((candidate) => directoryKey(candidate) === directory);
     if (match) updates.set(`${track.songId}:${track.trackId}`, match);
   }
 

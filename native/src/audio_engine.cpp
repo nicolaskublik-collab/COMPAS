@@ -2,6 +2,9 @@
 #define NOMINMAX
 #endif
 
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -163,12 +166,14 @@ std::atomic<bool> eventsMuted{false};
 void emit(const json& message) {
   if (eventsMuted.load()) return;
   std::lock_guard<std::mutex> lock(outputMutex);
-  std::cout << message.dump() << std::endl;
+  // Device and file names may carry bytes that are not valid UTF-8: replace them, never fail.
+  std::cout << message.dump(-1, ' ', false, json::error_handler_t::replace) << std::endl;
 }
 
 RtAudio::Api parseApi(const std::string& value) {
   if (value == "asio") return RtAudio::WINDOWS_ASIO;
   if (value == "wasapi") return RtAudio::WINDOWS_WASAPI;
+  if (value == "core") return RtAudio::MACOSX_CORE;
   if (value == "directsound") return RtAudio::WINDOWS_DS;
   throw std::runtime_error("API de audio no reconocida.");
 }
@@ -177,6 +182,7 @@ std::string apiName(RtAudio::Api api) {
   switch (api) {
     case RtAudio::WINDOWS_ASIO: return "asio";
     case RtAudio::WINDOWS_WASAPI: return "wasapi";
+    case RtAudio::MACOSX_CORE: return "core";
     case RtAudio::WINDOWS_DS: return "directsound";
     default: return "unknown";
   }
@@ -1112,6 +1118,8 @@ std::string processingKey(const json& request, unsigned int sampleRate) {
 void lowerThreadPriority() {
 #ifdef _WIN32
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #endif
 }
 
@@ -2008,7 +2016,9 @@ class EngineSession {
   }
 
   void poll() {
-    if (watchdog_.stalled(engine_.audio && engine_.audio->isStreamRunning(), engine_.callbackCount.load(),
+    // Core Audio closes the stream by itself when the interface is unplugged; closing it on
+    // purpose also drops engine_.audio, so a silent one always means a lost interface.
+    if (watchdog_.stalled(engine_.audio != nullptr, engine_.callbackCount.load(),
                           std::chrono::steady_clock::now())) {
       // Closing a dead driver can hang forever; the app starts a clean engine on the next Play.
       std::_Exit(kDeviceLostExitCode);
@@ -2530,7 +2540,7 @@ int main(int argc, char** argv) {
   try {
     if (argc >= 2 && std::string(argv[1]) == "--list-devices") {
       const std::string api = argc >= 3 ? argv[2] : "asio";
-      std::cout << listDevices(api).dump() << std::endl;
+      std::cout << listDevices(api).dump(-1, ' ', false, json::error_handler_t::replace) << std::endl;
       return 0;
     }
     if (argc >= 2) {

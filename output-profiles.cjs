@@ -20,7 +20,7 @@ function routeExists(route, outputChannels) {
 function validateProfile(profile) {
   if (!profile || typeof profile.id !== 'string' || profile.id.length === 0 || profile.id.length > 60
     || typeof profile.name !== 'string' || profile.name.trim().length === 0 || profile.name.length > 60
-    || !['asio', 'wasapi'].includes(profile.api)
+    || !['asio', 'wasapi', 'core'].includes(profile.api)
     || typeof profile.deviceName !== 'string' || profile.deviceName.length === 0 || profile.deviceName.length > 300
     || !Number.isInteger(profile.outputChannels) || profile.outputChannels < 2 || profile.outputChannels > 64
     || !ROLES.every((role) => routeExists(profile.routes?.[role], profile.outputChannels))) {

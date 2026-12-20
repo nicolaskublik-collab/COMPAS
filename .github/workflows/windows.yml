@@ -45,9 +45,45 @@ jobs:
           name: windows-installer
           path: dist/Compas-Setup-*.exe
 
+  mac:
+    runs-on: macos-15-intel
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check and build native audio engine
+        run: npm run check
+
+      - name: Test audio engine
+        run: npm run test:native
+
+      - name: Test library helpers
+        run: npm run test:js
+
+      - name: Build Mac disk image
+        run: npm run dist:mac
+
+      - name: Start the packaged app
+        run: node scripts/smoke-mac.cjs
+
+      - name: Upload Mac disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-intel
+          path: dist/Compas-*-mac-intel.dmg
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, mac]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -58,8 +94,16 @@ jobs:
           name: windows-installer
           path: dist
 
+      - name: Download Mac disk image
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-intel
+          path: dist
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: dist/Compas-Setup-*.exe
+          files: |
+            dist/Compas-Setup-*.exe
+            dist/Compas-*-mac-intel.dmg

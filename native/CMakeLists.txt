@@ -3,6 +3,8 @@ cmake_minimum_required(VERSION 3.24)
 # Static C++ runtime: the engine also runs on computers without the Visual C++ Redistributable.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Oldest macOS supported, the same as Electron")
+
 project(CompasAudio LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -11,8 +13,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(RTAUDIO_BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
 set(RTAUDIO_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(RTAUDIO_API_ASIO ON CACHE BOOL "" FORCE)
-set(RTAUDIO_API_WASAPI ON CACHE BOOL "" FORCE)
+if(WIN32)
+  set(RTAUDIO_API_ASIO ON CACHE BOOL "" FORCE)
+  set(RTAUDIO_API_WASAPI ON CACHE BOOL "" FORCE)
+endif()
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(RTAUDIO_API_DS OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 
