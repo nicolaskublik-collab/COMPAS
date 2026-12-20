@@ -25,7 +25,7 @@ for (const stream of [app.stdout, app.stderr]) stream.on('data', (data) => { out
 app.once('exit', (code) => fail(`The app closed by itself (${code}). ${output.slice(-1500)}`));
 setTimeout(async () => {
   const pages = await (await fetch('http://127.0.0.1:9333/json')).json();
-  const page = pages.find((item) => item.url.endsWith('index.html'));
+  const page = pages.find((item) => item.url.includes('index.html'));
   if (!page) throw new Error(`The window did not open: ${JSON.stringify(pages)} ${output.slice(-1500)}`);
   const socket = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve) => { socket.onopen = resolve; });
